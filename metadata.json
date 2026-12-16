@@ -1,0 +1,6 @@
+{
+  "name": "K'tav Vault Studio",
+  "description": "Sacred Precision Halachic STAM inspection workstation powered by a 4-Stage Hybrid Precision Engine (Optical Quality Gate, OpenCV.js Topology, Local ONNX Screening, Targeted Blind Gemini 4 Vision Arbitrator, and Active Learning Dataset Lab).",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

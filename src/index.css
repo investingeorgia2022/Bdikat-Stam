@@ -1,0 +1,160 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-ui: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-stam: "Frank Ruhl Libre", "David Libre", Georgia, serif;
+    --font-stam-alt: "David Libre", "Frank Ruhl Libre", Georgia, serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+    --bg-canvas: #F7F3EA;
+    --bg-surface: #FFFDF8;
+    --bg-elevated: #F2ECE0;
+    --border-hairline: rgba(154, 113, 50, 0.22);
+    --border-subtle: rgba(28, 25, 23, 0.09);
+    --text-primary: #1C1917;
+    --text-secondary: #57534E;
+    --accent-gold: #9A7132;
+    --accent-gold-soft: #B58942;
+  }
+
+  .dark {
+    --bg-canvas: #090C12;
+    --bg-surface: #111622;
+    --bg-elevated: #161D2C;
+    --border-hairline: rgba(212, 175, 106, 0.16);
+    --border-subtle: rgba(148, 163, 184, 0.12);
+    --text-primary: #F8F5EE;
+    --text-secondary: #94A3B8;
+    --accent-gold: #D4AF6A;
+    --accent-gold-soft: #E8C98A;
+  }
+
+  html {
+    font-family: var(--font-ui);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overflow-x: hidden;
+  }
+}
+
+.font-stam {
+  font-family: var(--font-stam);
+}
+
+.font-stam-alt {
+  font-family: var(--font-stam-alt);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.surface-panel {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.surface-glass {
+  background-color: rgba(255, 253, 248, 0.86);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.dark .surface-glass {
+  background-color: rgba(17, 22, 34, 0.82);
+}
+
+.sacred-lock-glow {
+  border-color: rgba(212, 175, 106, 0.55);
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.35), 0 0 18px rgba(99, 102, 241, 0.16);
+}
+
+.arbitrator-shimmer {
+  background: linear-gradient(120deg, rgba(6, 182, 212, 0.12), rgba(212, 175, 106, 0.14));
+  border-color: rgba(6, 182, 212, 0.35);
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(212, 175, 106, 0.45);
+}
+
+@media print {
+  @page {
+    margin: 12mm;
+  }
+  html,
+  body {
+    background: #FFFFFF !important;
+    color: #1C1917 !important;
+    height: auto !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-certificate-backdrop {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    background: #FFFFFF !important;
+    backdrop-filter: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .print-certificate-shell {
+    max-width: 100% !important;
+    max-height: none !important;
+    height: auto !important;
+    display: block !important;
+    overflow: visible !important;
+  }
+  .print-certificate-scroll {
+    overflow: visible !important;
+    max-height: none !important;
+    height: auto !important;
+  }
+  .print-certificate {
+    position: static !important;
+    box-shadow: none !important;
+    border: 1.5px solid #9A7132 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 20px !important;
+    background: #FFFDF8 !important;
+    color: #1C1917 !important;
+    break-inside: avoid;
+  }
+}
