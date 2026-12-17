@@ -70,7 +70,12 @@ export const TopBar: React.FC<TopBarProps> = ({
       Icon: Database,
     },
     { id: 'billing', label: t.nav.billing, mobileLabel: t.nav.billing, Icon: CreditCard },
-    { id: 'settings', label: t.nav.settings, mobileLabel: t.nav.settings, Icon: Settings },
+    {
+      id: 'settings',
+      label: t.nav.settings,
+      mobileLabel: lang === 'ka' ? 'მორგება' : t.nav.settings,
+      Icon: Settings,
+    },
   ];
 
   const isUnlimited =

@@ -4,7 +4,9 @@ import type {
   EngineSettings,
   HalachicDiffToken,
   HalachicVerdict,
+  HolisticAuditResult,
   LetterAnomaly,
+  OpticalMetrics,
   ScriptStyle,
   SegmentedLetter,
 } from '../types/stam';
@@ -282,8 +284,24 @@ export function realignAfterArbitration(
     }
   });
 
+  const hasAuthoritativeText = effectiveLetters.some(
+    (l) => l.recognitionSource === 'onnx' || l.recognitionSource === 'holistic_audit'
+  );
+  const mergedDibukCount = anomalies.filter((a) => a.anomaly_type === 'body_dibuk').length;
+
   const updatedAnomalies = anomalies.map((a) => {
-    if (a.anomaly_type === 'chaser_missing') return a;
+    if (a.anomaly_type === 'chaser_missing' || a.anomaly_type === 'yeter_extra') {
+      if (!hasAuthoritativeText) {
+        return {
+          ...a,
+          severity: 'bdieved' as const,
+          is_advisory: true,
+          kesidran_irreparable: false,
+          local_confidence: Math.min(a.local_confidence, 0.38),
+        };
+      }
+      return a;
+    }
     const aligned = alignByLetter.get(a.letter_index);
     if (!aligned) return a;
     const nextExpected = aligned.expected || a.expected_char;
@@ -295,12 +313,14 @@ export function realignAfterArbitration(
     const arb = a.arbitrator_verdict_json;
     let severity = a.severity;
     let resolved = a.resolved;
+    let isAdvisory = a.is_advisory;
     let kesidranIrreparable = a.kesidran_irreparable;
     let kesidranReasonKa = a.kesidran_reason_ka;
     const hasSubsequent = a.letter_index < effectiveLetters.length - 1;
 
     if (
       arb &&
+      arb.source === 'gemini_live' &&
       ((/[\u05D0-\u05EA]/.test(arb.identified_letter) &&
         nextExpected &&
         arb.identified_letter !== nextExpected &&
@@ -308,6 +328,7 @@ export function realignAfterArbitration(
         arb.halachic_assessment === 'pasul')
     ) {
       severity = isSacred ? 'rabbi_review' : 'pasul';
+      isAdvisory = false;
       resolved = false;
       const k = evaluateKesidranRepairability(docType, a.anomaly_type, isSacred, hasSubsequent);
       kesidranIrreparable = k.irreparable;
@@ -320,15 +341,19 @@ export function realignAfterArbitration(
       is_sacred_name: isSacred,
       sacred_name_word: sacredWord,
       severity,
+      is_advisory: isAdvisory,
       resolved,
       kesidran_irreparable: kesidranIrreparable,
       kesidran_reason_ka: kesidranReasonKa,
     };
   });
 
-  const missingExtraCount = diffTokens.filter(
-    (d) => d.status === 'chaser' || d.status === 'yeter' || d.status === 'substitution'
+  const rawChaserCount = diffTokens.filter((d) => d.status === 'chaser').length;
+  const adjustedChaserCount = Math.max(0, rawChaserCount - mergedDibukCount);
+  const yeterAndSubCount = diffTokens.filter(
+    (d) => d.status === 'yeter' || d.status === 'substitution'
   ).length;
+  const missingExtraCount = hasAuthoritativeText ? adjustedChaserCount + yeterAndSubCount : 0;
 
   return { diffTokens, updatedAnomalies, missingExtraCount };
 }
@@ -414,12 +439,21 @@ export function evaluateKesidranRepairability(
  * Combine Stage 2 deterministic topology + Stage 3 local screening + Needleman-Wunsch alignment
  * into actionable Halachic anomalies with Kesidran & Sacred Name protection metadata.
  */
+export interface VerdictContext {
+  hasAuthoritativeVerification?: boolean;
+  medianLetterHeightPx?: number;
+  hasAdvisories?: boolean;
+}
+
 export function buildHalachicAudit(
   inspectionId: string,
   docType: DocumentType,
   scriptStyle: ScriptStyle,
   letters: SegmentedLetter[],
-  tefillinParshaPreset?: EngineSettings['tefillinParshaPreset']
+  tefillinParshaPreset?: EngineSettings['tefillinParshaPreset'],
+  medianLetterHeightPx?: number,
+  opticalMetrics?: OpticalMetrics | null,
+  hasAuthoritativeVerification?: boolean
 ): {
   anomalies: LetterAnomaly[];
   diffTokens: HalachicDiffToken[];
@@ -433,7 +467,9 @@ export function buildHalachicAudit(
   const letterSignals: LetterAlignmentSignal[] = letters.map((l) => ({
     confidence: l.localConfidence,
     authoritative:
-      l.recognitionSource === 'onnx' || l.recognitionSource === 'gemini_arbitrator',
+      l.recognitionSource === 'onnx' ||
+      l.recognitionSource === 'holistic_audit' ||
+      l.recognitionSource === 'gemini_arbitrator',
     visualSimilarity: l.visualSimilarity,
   }));
   const diffTokens = alignChaserotYeterot(
@@ -465,10 +501,21 @@ export function buildHalachicAudit(
     };
   });
 
+  // Derive median letter height cleanly so low-resolution full-page shots (<52px) gate binarization artifacts
+  const effectiveMedianH = (() => {
+    if (typeof medianLetterHeightPx === 'number' && medianLetterHeightPx > 0) {
+      return medianLetterHeightPx;
+    }
+    if (letters.length === 0) return 0;
+    const hs = letters.map((l) => l.bbox.h).sort((a, b) => a - b);
+    return hs[Math.floor(hs.length / 2)] ?? 0;
+  })();
+  const isLowResShot = effectiveMedianH > 0 && effectiveMedianH < 52;
+
   const anomalies: LetterAnomaly[] = [];
   const emittedLetterIndices = new Set<number>();
   const MIN_STRUCTURAL_CONF = 0.55;
-  const HEI_CHET_TOUCH_CHARS = new Set(['ה', 'ח']);
+  const NON_HEI_EXCLUSION = new Set(['ת', 'ח', 'ב', 'מ', 'ס', 'ם']);
   const CLOSED_LOOP_NATURAL_CHARS = new Set(['ס', 'ם']);
 
   // Unused parameter kept in signature for API compatibility & future script-specific Halachic rules
@@ -482,14 +529,33 @@ export function buildHalachicAudit(
     const isSacred = Boolean(letter.isSacredName || aligned?.isSacredName);
     const sacredWord = letter.sacredNameWord || aligned?.sacredNameWord;
     const hasSubsequent = letter.index < letters.length - 1;
+    const isAuthoritative =
+      letter.recognitionSource === 'onnx' ||
+      letter.recognitionSource === 'holistic_audit' ||
+      letter.recognitionSource === 'gemini_arbitrator';
+    const isLowLocalConf = letter.localConfidence < 0.5;
+    const isSmallGlyph = Math.max(letter.bbox.w, letter.bbox.h) < 64;
 
-    // 1. Body Dibuk (Critical Pasul) — requires structural confidence >= 0.55
+    // 1. Body Dibuk (Critical Pasul) — preserve high-confidence ink touches,
+    // while routing low-confidence (<0.50) or small-crop (<64px) / thin-bridge unverified guesses
+    // cleanly to manual verification (გადამოწმება / בדיקה מקרוב / Child Test) instead of automatic hard Pasul.
     if (
       letter.suspectedDibuk === 'body_dibuk' &&
       (letter.dibukConfidence ?? 0.8) >= MIN_STRUCTURAL_CONF
     ) {
       emittedLetterIndices.add(letter.index);
       const k = evaluateKesidranRepairability(docType, 'body_dibuk', isSacred, hasSubsequent);
+      const dibukConf = letter.dibukConfidence ?? 0.8;
+      const isThinOrLowDensityBridge =
+        (letter.dibukBridgePx !== undefined && letter.dibukBridgePx <= 2) ||
+        (letter.dibukValleyDensity !== undefined && letter.dibukValleyDensity < 0.16) ||
+        (isLowLocalConf && (letter.dibukBridgePx ?? 99) <= 3);
+      const highConfidenceClearDibuk =
+        isAuthoritative ||
+        (dibukConf >= 0.86 && !isThinOrLowDensityBridge && (!isLowLocalConf || !isSmallGlyph)) ||
+        (!isLowResShot && !isSmallGlyph && !isLowLocalConf && dibukConf >= 0.72);
+      const routeToManualVerify = !highConfidenceClearDibuk;
+
       anomalies.push({
         id: `anom-${inspectionId}-${letter.index}-dibuk`,
         inspection_id: inspectionId,
@@ -501,14 +567,23 @@ export function buildHalachicAudit(
         second_prob: letter.secondProb,
         bbox_json: letter.bbox,
         anomaly_type: 'body_dibuk',
-        severity: isSacred ? 'rabbi_review' : 'pasul',
+        severity: routeToManualVerify ? 'bdieved' : isSacred ? 'rabbi_review' : 'pasul',
         local_confidence: letter.localConfidence,
         arbitrator_verdict_json: null,
         child_test_status: 'pending',
         is_sacred_name: isSacred,
         sacred_name_word: sacredWord,
-        kesidran_irreparable: k.irreparable,
-        kesidran_reason_ka: k.reasonKa,
+        kesidran_irreparable: routeToManualVerify || isSacred ? false : k.irreparable,
+        kesidran_reason_ka: routeToManualVerify
+          ? isSacred
+            ? 'זהירות — שם הקודש! შესაძლო შეხება დაბალ სიზუსტეზე (<50%) ან მცირე ფრაგმენტზე (<64px) — საჭიროებს ხელით გადამოწმებას (בדיקה מקרוב / Child Test).'
+            : 'გადამოწმება გამადიდებლით — შესაძლო შეხება / დაბალი სიზუსტე ან მცირე ფრაგმენტი (<64px) (בדיקה מקרוב / Child Test).'
+          : k.reasonKa,
+        is_advisory: routeToManualVerify ? true : undefined,
+        is_low_res_advisory: routeToManualVerify ? true : undefined,
+        advisory_note_ka: routeToManualVerify
+          ? 'გადამოწმება გამადიდებლით — შესაძლო დიბუკი (דיבוק) დაბალ სიზუსტეზე / მცირე ფრაგმენტზე (<64px) — გადაამოწმეთ Child Test-ით.'
+          : undefined,
         resolved: false,
         composite_384_b64: letter.composite384B64,
         binary_64_b64: letter.binary64B64,
@@ -553,10 +628,14 @@ export function buildHalachicAudit(
       return;
     }
 
-    // 3. Parchment Hole (נקב) intersecting or inside ink contour — requires structural confidence >= 0.55
+    // 3. Parchment Hole (נקב) intersecting or inside ink contour — gate weak/small-crop heuristic guesses
+    // out of automatic hard Pasul and route to manual verification.
     if (letter.suspectedHole && (letter.holeConfidence ?? 0) >= MIN_STRUCTURAL_CONF) {
       emittedLetterIndices.add(letter.index);
       const k = evaluateKesidranRepairability(docType, 'parchment_hole', isSacred, hasSubsequent);
+      const holeConf = letter.holeConfidence ?? 0;
+      const routeHoleToManual =
+        !isAuthoritative && (isLowLocalConf || (isSmallGlyph && holeConf < 0.85));
       anomalies.push({
         id: `anom-${inspectionId}-${letter.index}-hole`,
         inspection_id: inspectionId,
@@ -568,14 +647,27 @@ export function buildHalachicAudit(
         second_prob: letter.secondProb,
         bbox_json: letter.bbox,
         anomaly_type: 'parchment_hole',
-        severity: isSacred ? 'rabbi_review' : k.irreparable ? 'pasul' : 'rabbi_review',
+        severity: routeHoleToManual
+          ? 'bdieved'
+          : isSacred
+            ? 'rabbi_review'
+            : k.irreparable
+              ? 'pasul'
+              : 'rabbi_review',
         local_confidence: letter.localConfidence,
         arbitrator_verdict_json: null,
         child_test_status: 'pending',
         is_sacred_name: isSacred,
         sacred_name_word: sacredWord,
-        kesidran_irreparable: k.irreparable,
-        kesidran_reason_ka: k.reasonKa,
+        kesidran_irreparable: routeHoleToManual || isSacred ? false : k.irreparable,
+        kesidran_reason_ka: routeHoleToManual
+          ? 'გადამოწმება სინათლეზე / გამადიდებლით — შესაძლო ნახვრეტი (נקב) დაბალ სიზუსტეზე ან მცირე ფრაგმენტზე (<64px) — საჭიროებს ხელით შემოწმებას.'
+          : k.reasonKa,
+        is_advisory: routeHoleToManual ? true : undefined,
+        is_low_res_advisory: routeHoleToManual ? true : undefined,
+        advisory_note_ka: routeHoleToManual
+          ? 'გადამოწმება სინათლეზე — შესაძლო נקב (<64px / <50%) — გადაამოწმეთ Child Test-ით და ფიზიკურად.'
+          : undefined,
         resolved: false,
         composite_384_b64: letter.composite384B64,
         binary_64_b64: letter.binary64B64,
@@ -585,35 +677,31 @@ export function buildHalachicAudit(
       return;
     }
 
-    const isAuthoritative =
-      letter.recognitionSource === 'onnx' || letter.recognitionSource === 'gemini_arbitrator';
-    const isSmallGlyph = Math.max(letter.bbox.w, letter.bbox.h) < 64;
-    const isLowLocalConf = letter.localConfidence < 0.5;
-
-    // 4. Hairline crack / Hefsek (הפסק) — stricter confidence on small (<64px) crops & Sacred Names,
-    // and never auto-promote low-confidence (< 0.50) heuristic guesses into hard Pasul without ONNX / Stage 4 confirmation
+    // 4. Hairline crack / Hefsek (הפסק) — preserve clear high-confidence breaks,
+    // while routing low-confidence (<0.50) or small-crop (<64px) micro-crack guesses and unverified Sacred Name guesses
+    // cleanly to manual verification (გადამოწმება / בדיקה מקרוב / Child Test) — NEVER automatic hard Pasul.
     const crackConf = letter.crackConfidence ?? 0;
-    const minCrackConf = isSacred || isSmallGlyph ? 0.74 : MIN_STRUCTURAL_CONF;
+    const minCrackConf = isSacred || isSmallGlyph ? 0.72 : MIN_STRUCTURAL_CONF;
     if (letter.suspectedCrack && crackConf >= minCrackConf) {
       emittedLetterIndices.add(letter.index);
       const k = evaluateKesidranRepairability(docType, 'hefsek_crack', isSacred, hasSubsequent);
-      const strongCrackConfirmed =
+      const clearHighConfCrack =
         isAuthoritative ||
-        (!isLowLocalConf && !isSacred && (!isSmallGlyph || crackConf >= 0.88) && crackConf >= 0.8);
-      const autoPasulBlocked = !strongCrackConfirmed;
-      const crackSeverity: HalachicVerdict = autoPasulBlocked
-        ? 'rabbi_review'
-        : k.irreparable
-          ? 'pasul'
-          : isSacred
-            ? 'rabbi_review'
+        (!isLowLocalConf && crackConf >= 0.8 && (!isSmallGlyph || crackConf >= 0.88));
+      const routeCrackToManual = !clearHighConfCrack;
+      const crackSeverity: HalachicVerdict = routeCrackToManual
+        ? 'bdieved'
+        : isSacred
+          ? 'rabbi_review'
+          : k.irreparable
+            ? 'pasul'
             : 'needs_repair';
       const crackReason = isSacred
-        ? autoPasulBlocked
-          ? 'זהירות — שם הקודש! სავარაუდო მცირე ბზარი/გაყოფა (დაბალი სიზუსტე <50% ან მცირე ფრაგმენტი). საჭიროებს Stage 4 არბიტრის ან რაბინის გადამოწმებას, სანამ ფსული დადგინდება.'
+        ? routeCrackToManual
+          ? 'זהירות — שם הקודש! სუსტი მიკრო-ბზარის სიგნალი (<50% სიზუსტე ან <64px ფრაგმენტი) გადამისამართებულია ხელით გადამოწმებაზე (בדיקה מקרוב / Child Test) და ავტომატურად არ ითვლება פסול-ად.'
           : k.reasonKa
-        : autoPasulBlocked
-          ? 'დაბალი ლოკალური სიზუსტე (<50%) ან მცირე ფრაგმენტი (<64px) — მცირე ჰეფსეკის სიგნალი მონიშნულია გადამოწმებისთვის (Stage 4 / Child Test) და ავტომატურად არ ითვლება פסול-ად.'
+        : routeCrackToManual
+          ? 'დაბალი ლოკალური სიზუსტე (<50%) ან მცირე ფრაგმენტი (<64px) — მიკრო-ჰეფსეკის სიგნალი მონიშნულია ხელით გადამოწმებისთვის (בדיקה מקרוב / Child Test) და ავტომატურად არ ითვლება פסול-ად.'
           : k.reasonKa;
 
       anomalies.push({
@@ -633,8 +721,13 @@ export function buildHalachicAudit(
         child_test_status: 'pending',
         is_sacred_name: isSacred,
         sacred_name_word: sacredWord,
-        kesidran_irreparable: autoPasulBlocked ? false : k.irreparable,
+        kesidran_irreparable: routeCrackToManual || isSacred ? false : k.irreparable,
         kesidran_reason_ka: crackReason,
+        is_advisory: routeCrackToManual ? true : undefined,
+        is_low_res_advisory: routeCrackToManual && (isSmallGlyph || isLowResShot) ? true : undefined,
+        advisory_note_ka: routeCrackToManual
+          ? 'გადამოწმება გამადიდებლით — შესაძლო მიკრო-ჰეფსეკი (הפסק) დაბალ სიზუსტეზე / მცირე ფრაგმენტზე (<64px) — გახსენით Child Test.'
+          : undefined,
         resolved: false,
         composite_384_b64: letter.composite384B64,
         binary_64_b64: letter.binary64B64,
@@ -645,7 +738,8 @@ export function buildHalachicAudit(
     }
 
     // 5. Internal Self-Touch (נגיעה פנימית: ה→ח, closed ט→ם, or double-loop)
-    // Strictly gated by structural evidence >= 0.55 AND topological/character eligibility so clean ת/ל never false-flag
+    // Strictly restrict ה→ח gap-closure checks to letters whose canonical/expected or high-confidence recognized
+    // shape is ה — NEVER emit ה→ח on ת, ח, ב, מ, ס, ם!
     const touchConf = letter.internalTouchConfidence ?? 0;
     const isEligibleInternalTouch = (() => {
       if (!letter.suspectedInternalTouch || touchConf < MIN_STRUCTURAL_CONF) return false;
@@ -656,26 +750,36 @@ export function buildHalachicAudit(
           !CLOSED_LOOP_NATURAL_CHARS.has(letter.predictedChar)
         );
       }
-      // hei_chet_bridge: only fire on letters that actually relate to ה or ח (or strong confirmed demo truth)
-      return (
-        touchConf >= 0.88 ||
-        HEI_CHET_TOUCH_CHARS.has(expectedChar) ||
-        HEI_CHET_TOUCH_CHARS.has(letter.predictedChar) ||
-        (Boolean(letter.secondChar) && HEI_CHET_TOUCH_CHARS.has(letter.secondChar!))
-      );
+      // hei_chet_bridge: strictly require expectedChar === 'ה' OR (no expectedChar and high-conf/authoritative 'ה')
+      const canonicalChar = aligned?.expected || letter.expectedChar || '';
+      const hasConfidentRecognition = isAuthoritative || letter.localConfidence >= 0.65;
+      if (
+        touchConf < 0.91 &&
+        (NON_HEI_EXCLUSION.has(canonicalChar) ||
+          (hasConfidentRecognition && NON_HEI_EXCLUSION.has(letter.predictedChar)))
+      ) {
+        return false;
+      }
+      const isCanonicalHei = canonicalChar === 'ה';
+      const isRecognizedHei = hasConfidentRecognition && letter.predictedChar === 'ה';
+      return isCanonicalHei || (!canonicalChar && isRecognizedHei) || touchConf >= 0.91;
     })();
 
     if (isEligibleInternalTouch) {
       emittedLetterIndices.add(letter.index);
       const k = evaluateKesidranRepairability(docType, 'internal_touch', isSacred, hasSubsequent);
+      // Route low-confidence (<0.50), small-crop (<64px), or low-res (<52px) unverified internal self-touch guesses
+      // cleanly to manual verification (გადამოწმება / בדיקה מקרוב / Child Test) — NEVER automatic hard Pasul!
+      const routeTouchToManual =
+        !isAuthoritative &&
+        (isLowLocalConf ||
+          (isLowResShot && touchConf < 0.91) ||
+          (isSmallGlyph && touchConf < 0.88));
       const touchStrong =
-        isAuthoritative || (!isLowLocalConf && !isSmallGlyph && touchConf >= 0.72) || touchConf >= 0.88;
+        !routeTouchToManual &&
+        (isAuthoritative || (!isLowLocalConf && !isSmallGlyph && touchConf >= 0.72) || touchConf >= 0.91);
       const defaultSecond =
-        letter.internalTouchKind === 'closed_loop'
-          ? 'ם'
-          : expectedChar === 'ח' || letter.predictedChar === 'ח'
-            ? 'ה'
-            : 'ח';
+        letter.internalTouchKind === 'closed_loop' ? 'ם' : 'ח';
       anomalies.push({
         id: `anom-${inspectionId}-${letter.index}-touch`,
         inspection_id: inspectionId,
@@ -687,14 +791,29 @@ export function buildHalachicAudit(
         second_prob: Math.max(letter.secondProb, 0.34),
         bbox_json: letter.bbox,
         anomaly_type: 'internal_touch',
-        severity: isSacred ? 'rabbi_review' : touchStrong ? 'pasul' : 'rabbi_review',
+        severity: routeTouchToManual
+          ? 'bdieved'
+          : isSacred
+            ? 'rabbi_review'
+            : touchStrong
+              ? 'pasul'
+              : 'rabbi_review',
         local_confidence: letter.localConfidence,
         arbitrator_verdict_json: null,
         child_test_status: 'pending',
         is_sacred_name: isSacred,
         sacred_name_word: sacredWord,
-        kesidran_irreparable: isSacred || !touchStrong ? false : k.irreparable,
-        kesidran_reason_ka: k.reasonKa,
+        kesidran_irreparable: routeTouchToManual || isSacred || !touchStrong ? false : k.irreparable,
+        kesidran_reason_ka: routeTouchToManual
+          ? isSacred
+            ? 'זהירות — שם הקודש! შესაძლო შიდა შეხება (ה→ח) დაბალ სიზუსტეზე (<50%) ან მცირე ფრაგმენტზე (<64px) — გადაამოწმეთ გამადიდებლით / Child Test-ით.'
+            : 'გადამოწმება გამადიდებლით — მცირე ფრაგმენტზე (<64px) ან დაბალ სიზუსტეზე (<50%) ה-ს მარცხენა ფეხის სივრცე შეიძლება ვიზუალურად დაიხუროს (בדיקה מקרוב).'
+          : k.reasonKa,
+        is_advisory: routeTouchToManual ? true : undefined,
+        is_low_res_advisory: routeTouchToManual ? true : undefined,
+        advisory_note_ka: routeTouchToManual
+          ? 'გადამოწმება გამადიდებლით — ה→ח შიდა შეხების სიგნალი (<64px / <50%), საჭიროებს ხელით Child Test-ს ან Stage 4 Gemini 4-ს.'
+          : undefined,
         resolved: false,
         composite_384_b64: letter.composite384B64,
         binary_64_b64: letter.binary64B64,
@@ -763,18 +882,61 @@ export function buildHalachicAudit(
         color_crop_b64: letter.colorCropB64,
         skeleton_crop_b64: letter.skeletonCropB64,
       });
+      return;
+    }
+
+    // 7. Inter-line Vertical Proximity Advisory (Soft Amber Magnifier Check — NEVER red pasul)
+    if (letter.interlineAdvisory) {
+      emittedLetterIndices.add(letter.index);
+      anomalies.push({
+        id: `anom-${inspectionId}-${letter.index}-interline`,
+        inspection_id: inspectionId,
+        letter_index: letter.index,
+        line_index: letter.lineIndex,
+        expected_char: expectedChar,
+        detected_char: getHonestDisplayChar(letter).char,
+        second_char: null,
+        second_prob: 0,
+        bbox_json: letter.bbox,
+        anomaly_type: 'interline_proximity',
+        severity: 'bdieved',
+        local_confidence: letter.localConfidence,
+        arbitrator_verdict_json: null,
+        child_test_status: 'pending',
+        is_sacred_name: isSacred,
+        sacred_name_word: sacredWord,
+        kesidran_irreparable: false,
+        is_advisory: true,
+        interline_gap_px: letter.interlineGapPx,
+        interline_target_line: letter.interlineTargetLine ?? letter.lineIndex + 1,
+        advisory_note_ka:
+          letter.advisoryNoteKa ||
+          `L${letter.lineIndex + 1} → L${(letter.interlineTargetLine ?? letter.lineIndex + 1) + 1}: მცირე ვერტიკალური მანძილი (${letter.interlineGapPx ?? 2}px) — გადამოწმება გამადიდებლით (בדיקה מקרוב).`,
+        resolved: false,
+        composite_384_b64: letter.composite384B64,
+        binary_64_b64: letter.binary64B64,
+        color_crop_b64: letter.colorCropB64,
+        skeleton_crop_b64: letter.skeletonCropB64,
+      });
     }
   });
 
   // Include missing (Chaser) letters detected in canonical alignment.
-  // Without an authoritative ONNX/Gemini model, cap emissions by true letter-count deficit
-  // so alignment jitter on full handwritten scrolls never fabricates false Kesidran-Pasul cards.
-  const hasAuthoritativeModel = letters.some(
-    (l) => l.recognitionSource === 'onnx' || l.recognitionSource === 'gemini_arbitrator'
+  // Subtract flagged body_dibuk multi-letter merges from apparent letter-count deficit so merged letter pairs
+  // are NEVER double-counted as "missing letters" (חסר).
+  // Furthermore, WITHOUT authoritative text verification (loaded .onnx OR live Gemini 4 Holistic Audit),
+  // NEVER emit hard Pasul / kesidran_irreparable / 99% confidence chaser_missing cards!
+  const hasAuthoritativeText = letters.some(
+    (l) => l.recognitionSource === 'onnx' || l.recognitionSource === 'holistic_audit'
   );
-  const maxChaserCards = hasAuthoritativeModel
-    ? 3
-    : Math.max(0, Math.min(3, canonical.chars.length - letters.length));
+  const mergedDibukCount = anomalies.filter((a) => a.anomaly_type === 'body_dibuk').length;
+  const totalChaserTokens = diffTokens.filter((d) => d.status === 'chaser').length;
+  const apparentDeficit = Math.max(0, canonical.chars.length - letters.length);
+  const adjustedDeficit = Math.max(0, apparentDeficit - mergedDibukCount);
+
+  const maxChaserCards = hasAuthoritativeText
+    ? Math.max(0, Math.min(3, totalChaserTokens - mergedDibukCount))
+    : Math.max(0, Math.min(3, adjustedDeficit));
 
   let missingAdded = 0;
   diffTokens.forEach((tok) => {
@@ -782,33 +944,118 @@ export function buildHalachicAudit(
       missingAdded++;
       const neighbor = letters[Math.min(tok.index, letters.length - 1)];
       const k = evaluateKesidranRepairability(docType, 'chaser_missing', tok.isSacredName, true);
-      anomalies.push({
-        id: `anom-${inspectionId}-chaser-${tok.index}`,
-        inspection_id: inspectionId,
-        letter_index: tok.index,
-        line_index: neighbor.lineIndex,
-        expected_char: tok.expected,
-        detected_char: '∅',
-        bbox_json: neighbor.bbox,
-        anomaly_type: 'chaser_missing',
-        severity: 'pasul',
-        local_confidence: 0.99,
-        arbitrator_verdict_json: null,
-        child_test_status: 'pending',
-        is_sacred_name: tok.isSacredName,
-        sacred_name_word: tok.sacredNameWord,
-        kesidran_irreparable: k.irreparable,
-        kesidran_reason_ka: k.reasonKa,
-        resolved: false,
-        composite_384_b64: neighbor.composite384B64,
-        binary_64_b64: neighbor.binary64B64,
-        color_crop_b64: neighbor.colorCropB64,
-        skeleton_crop_b64: neighbor.skeletonCropB64,
-      });
+      if (!hasAuthoritativeText) {
+        // Offline / unverified text mode: soft amber advisory ONLY (never pasul, never kesidran_irreparable, never 99%)
+        anomalies.push({
+          id: `anom-${inspectionId}-chaser-${tok.index}`,
+          inspection_id: inspectionId,
+          letter_index: tok.index,
+          line_index: neighbor.lineIndex,
+          expected_char: tok.expected,
+          detected_char: '∅',
+          bbox_json: neighbor.bbox,
+          anomaly_type: 'chaser_missing',
+          severity: 'bdieved',
+          local_confidence: 0.35,
+          arbitrator_verdict_json: null,
+          child_test_status: 'pending',
+          is_sacred_name: false,
+          sacred_name_word: tok.sacredNameWord,
+          kesidran_irreparable: false,
+          is_advisory: true,
+          is_low_res_advisory: true,
+          advisory_note_ka: `დაუდასტურებელი რაოდენობრივი სხვაობა (${adjustedDeficit} ასო, ${mergedDibukCount} შერწყმული წყვილის გამოკლებით) — საჭიროებს ONNX ან Live Gemini 4 ტექსტურ აუდიტს.`,
+          kesidran_reason_ka:
+            'არავერიფიცირებული სეგმენტაციის სხვაობა (Offline Preview) — არ ითვლება פסול כסדרן-ად Live Gemini 4 ან ONNX დადასტურების გარეშე.',
+          resolved: false,
+          composite_384_b64: neighbor.composite384B64,
+          binary_64_b64: neighbor.binary64B64,
+          color_crop_b64: neighbor.colorCropB64,
+          skeleton_crop_b64: neighbor.skeletonCropB64,
+        });
+      } else {
+        anomalies.push({
+          id: `anom-${inspectionId}-chaser-${tok.index}`,
+          inspection_id: inspectionId,
+          letter_index: tok.index,
+          line_index: neighbor.lineIndex,
+          expected_char: tok.expected,
+          detected_char: '∅',
+          bbox_json: neighbor.bbox,
+          anomaly_type: 'chaser_missing',
+          severity: 'pasul',
+          local_confidence: 0.92,
+          arbitrator_verdict_json: null,
+          child_test_status: 'pending',
+          is_sacred_name: tok.isSacredName,
+          sacred_name_word: tok.sacredNameWord,
+          kesidran_irreparable: k.irreparable,
+          kesidran_reason_ka: k.reasonKa,
+          resolved: false,
+          composite_384_b64: neighbor.composite384B64,
+          binary_64_b64: neighbor.binary64B64,
+          color_crop_b64: neighbor.colorCropB64,
+          skeleton_crop_b64: neighbor.skeletonCropB64,
+        });
+      }
     }
   });
 
-  const summary = computeOverallVerdict(anomalies);
+  // 8. Deterministic Per-Line Ink Fading Advisory (group contiguous faded lines into concise verify_macro cards)
+  if (opticalMetrics?.fadedLineNumbers && opticalMetrics.fadedLineNumbers.length > 0 && letters.length > 0) {
+    const sortedLines = [...new Set(opticalMetrics.fadedLineNumbers)].sort((a, b) => a - b);
+    const runs: Array<[number, number]> = [];
+    for (const ln of sortedLines) {
+      const last = runs[runs.length - 1];
+      if (last && ln === last[1] + 1) {
+        last[1] = ln;
+      } else {
+        runs.push([ln, ln]);
+      }
+    }
+
+    runs.slice(0, 3).forEach(([startLn, endLn]) => {
+      const repLetter =
+        enrichedLetters.find((l) => l.lineIndex === startLn - 1) ||
+        enrichedLetters[0];
+      if (!repLetter) return;
+      const rangeLabel = startLn === endLn ? `სტრიქონი ${startLn}` : `სტრიქონები ${startLn}–${endLn}`;
+      anomalies.push({
+        id: `anom-${inspectionId}-fading-${startLn}-${endLn}`,
+        inspection_id: inspectionId,
+        letter_index: repLetter.index,
+        line_index: startLn - 1,
+        expected_char: repLetter.expectedChar || repLetter.predictedChar || 'א',
+        detected_char: getHonestDisplayChar(repLetter).char,
+        second_char: null,
+        second_prob: 0,
+        bbox_json: repLetter.bbox,
+        anomaly_type: 'ink_fading',
+        severity: 'bdieved',
+        local_confidence: 0.78,
+        arbitrator_verdict_json: null,
+        child_test_status: 'pending',
+        is_sacred_name: false,
+        kesidran_irreparable: false,
+        is_advisory: true,
+        advisory_note_ka: `${rangeLabel}: მელანი ოდნავ ღიაა ქვედა სტრიქონებთან შედარებით — გადაამოწმეთ კარგ შუქზე (განსაკუთრებით ხიდები და שמות הקודש).`,
+        resolved: false,
+        composite_384_b64: repLetter.composite384B64,
+        binary_64_b64: repLetter.binary64B64,
+        color_crop_b64: repLetter.colorCropB64,
+        skeleton_crop_b64: repLetter.skeletonCropB64,
+      });
+    });
+  }
+
+  const effectiveAuthoritative =
+    typeof hasAuthoritativeVerification === 'boolean'
+      ? hasAuthoritativeVerification
+      : hasAuthoritativeText;
+  const summary = computeOverallVerdict(anomalies, {
+    hasAuthoritativeVerification: effectiveAuthoritative,
+    medianLetterHeightPx: effectiveMedianH,
+  });
   return {
     anomalies,
     diffTokens,
@@ -817,12 +1064,109 @@ export function buildHalachicAudit(
   };
 }
 
-export function computeOverallVerdict(anomalies: LetterAnomaly[]): {
+/**
+ * Honest letter display helper: never shows low-confidence (< 0.60) geometric fallback guesses
+ * when no .onnx model or Gemini audit has verified the glyph.
+ */
+export function getHonestDisplayChar(letter: SegmentedLetter): {
+  char: string;
+  unverified: boolean;
+} {
+  const isVerifiedSource =
+    letter.recognitionSource === 'onnx' ||
+    letter.recognitionSource === 'holistic_audit' ||
+    letter.recognitionSource === 'gemini_arbitrator';
+
+  if (isVerifiedSource && letter.predictedChar && letter.predictedChar !== '?') {
+    return { char: letter.predictedChar, unverified: false };
+  }
+  if (letter.localConfidence >= 0.6 && letter.predictedChar && letter.predictedChar !== '?') {
+    return { char: letter.predictedChar, unverified: false };
+  }
+  return {
+    char: letter.expectedChar || '·',
+    unverified: true,
+  };
+}
+
+/**
+ * Maps verified literal line transcriptions from the Holistic Multi-Strip STAM Audit
+ * onto Stage 2 segmented letters line-by-line (strict RTL order), replacing low-confidence
+ * geometric fallback guesses while preserving ONNX and Blind Arbitrator reads.
+ */
+export function applyHolisticTranscriptionsToLetters(
+  letters: SegmentedLetter[],
+  holistic: HolisticAuditResult
+): SegmentedLetter[] {
+  if (!holistic.literal_line_transcriptions || holistic.literal_line_transcriptions.length === 0) {
+    return letters;
+  }
+
+  const byLine = new Map<number, SegmentedLetter[]>();
+  for (const l of letters) {
+    const arr = byLine.get(l.lineIndex);
+    if (arr) arr.push(l);
+    else byLine.set(l.lineIndex, [l]);
+  }
+
+  const holisticCharByIndex = new Map<number, string>();
+
+  for (const entry of holistic.literal_line_transcriptions) {
+    const lineIdx = entry.line_number - 1;
+    const lineLetters = byLine.get(lineIdx);
+    if (!lineLetters || lineLetters.length === 0) continue;
+
+    // Extract pure Hebrew glyphs (Unicode RTL reading order matches lineLetters RTL order)
+    const hebrewChars = Array.from(entry.literal_text).filter((ch) => /[\u05D0-\u05EA]/.test(ch));
+    if (hebrewChars.length === 0) continue;
+
+    if (lineLetters.length === hebrewChars.length) {
+      for (let i = 0; i < lineLetters.length; i++) {
+        holisticCharByIndex.set(lineLetters[i].index, hebrewChars[i]);
+      }
+    } else {
+      // Proportional line mapping when segmentation differs slightly from literal line length
+      const ratio = hebrewChars.length / lineLetters.length;
+      for (let i = 0; i < lineLetters.length; i++) {
+        const mappedPos = Math.min(hebrewChars.length - 1, Math.floor(i * ratio));
+        holisticCharByIndex.set(lineLetters[i].index, hebrewChars[mappedPos]);
+      }
+    }
+  }
+
+  if (holisticCharByIndex.size === 0) return letters;
+
+  return letters.map((l) => {
+    const hChar = holisticCharByIndex.get(l.index);
+    if (!hChar) return l;
+    if (l.recognitionSource === 'onnx' || l.recognitionSource === 'gemini_arbitrator') {
+      return { ...l, holisticChar: hChar };
+    }
+    return {
+      ...l,
+      holisticChar: hChar,
+      predictedChar: hChar,
+      localConfidence: Math.max(l.localConfidence, 0.91),
+      recognitionSource: 'holistic_audit' as const,
+    };
+  });
+}
+
+export function computeOverallVerdict(
+  anomalies: LetterAnomaly[],
+  ctx?: VerdictContext
+): {
   verdict: HalachicVerdict;
   kesidranIrreparable: boolean;
   sacredNameAlerts: number;
 } {
-  const unresolved = anomalies.filter((a) => !a.resolved && a.child_test_status !== 'passed');
+  // Soft magnifier advisories (e.g. interline_proximity, ink_fading, low-res checks)
+  // never auto-escalate a clean parchment into pasul/needs_repair,
+  // BUT they DO prevent awarding top-tier כשר למהדרין without verification.
+  const unresolved = anomalies.filter(
+    (a) => !a.resolved && !a.is_advisory && a.child_test_status !== 'passed'
+  );
+  const unresolvedAdvisories = anomalies.filter((a) => !a.resolved && a.is_advisory);
   const kesidranIrreparable = unresolved.some((a) => a.kesidran_irreparable);
   const sacredNameAlerts = unresolved.filter((a) => a.is_sacred_name).length;
 
@@ -835,8 +1179,97 @@ export function computeOverallVerdict(anomalies: LetterAnomaly[]): {
   if (unresolved.some((a) => a.severity === 'needs_repair')) {
     return { verdict: 'needs_repair', kesidranIrreparable, sacredNameAlerts };
   }
-  if (unresolved.some((a) => a.severity === 'bdieved') || anomalies.some((a) => a.child_test_status === 'passed')) {
+  if (
+    unresolved.some((a) => a.severity === 'bdieved') ||
+    anomalies.some((a) => !a.is_advisory && a.child_test_status === 'passed')
+  ) {
     return { verdict: 'bdieved', kesidranIrreparable, sacredNameAlerts };
   }
+
+  // Honest Provisional Verdict Guard:
+  // NEVER award כשר למהדרין when running without authoritative verification (ONNX or Live Gemini 4),
+  // OR when medianLetterHeightPx < 52, OR when any verify_macro advisory remains open.
+  const isLowRes =
+    typeof ctx?.medianLetterHeightPx === 'number' &&
+    ctx.medianLetterHeightPx > 0 &&
+    ctx.medianLetterHeightPx < 52;
+  const isUnverified = ctx ? ctx.hasAuthoritativeVerification === false : false;
+  const hasOpenAdvisories = unresolvedAdvisories.length > 0 || Boolean(ctx?.hasAdvisories);
+
+  if (isUnverified || isLowRes || hasOpenAdvisories) {
+    return { verdict: 'provisional_clean', kesidranIrreparable: false, sacredNameAlerts: 0 };
+  }
+
   return { verdict: 'mehadrin', kesidranIrreparable: false, sacredNameAlerts: 0 };
+}
+
+export interface DiagnosticSummaryCounts {
+  dibukCount: number;
+  crackCount: number;
+  sacredNameAlerts: number;
+  sacredNameManualVerifyCount: number;
+  missingExtraCount: number;
+  rawDiffCount: number;
+  manualVerifyCount: number;
+}
+
+/**
+ * Shared diagnostic counter used across Studio Audit Drawer, Holistic Audit summary,
+ * and Official Certificate so Dibuk (דיבוק), Hefsek (הפסק), Sacred Names (שם קודש),
+ * and Chaserot v'Yeterot (חסרות ויתרות) diff counts are 100% consistent everywhere.
+ */
+export function computeDiagnosticCounts(
+  anomalies: LetterAnomaly[],
+  diffTokens: HalachicDiffToken[],
+  letters: SegmentedLetter[]
+): DiagnosticSummaryCounts {
+  let dibukCount = 0;
+  let crackCount = 0;
+  let sacredNameAlerts = 0;
+  let sacredNameManualVerifyCount = 0;
+  let manualVerifyCount = 0;
+  let mergedDibukCount = 0;
+
+  for (const a of anomalies) {
+    if (a.anomaly_type === 'body_dibuk') mergedDibukCount++;
+    const isSoftAdvisory =
+      Boolean(a.is_advisory) ||
+      a.anomaly_type === 'interline_proximity' ||
+      a.anomaly_type === 'ink_fading';
+    if (isSoftAdvisory) {
+      if (!a.resolved) {
+        manualVerifyCount++;
+        if (a.is_sacred_name) sacredNameManualVerifyCount++;
+      }
+    } else {
+      if (a.anomaly_type === 'body_dibuk' || a.anomaly_type === 'tagin_contact') dibukCount++;
+      if (a.anomaly_type === 'hefsek_crack') crackCount++;
+      if (!a.resolved && a.child_test_status !== 'passed' && a.is_sacred_name) {
+        sacredNameAlerts++;
+      }
+    }
+  }
+
+  const hasAuthoritativeText = letters.some(
+    (l) => l.recognitionSource === 'onnx' || l.recognitionSource === 'holistic_audit'
+  );
+  const rawChaserCount = diffTokens.filter((d) => d.status === 'chaser').length;
+  const yeterAndSubCount = diffTokens.filter(
+    (d) => d.status === 'yeter' || d.status === 'substitution'
+  ).length;
+  const rawDiffCount = rawChaserCount + yeterAndSubCount;
+  const adjustedChaserCount = Math.max(0, rawChaserCount - mergedDibukCount);
+  const missingExtraCount = hasAuthoritativeText
+    ? adjustedChaserCount + yeterAndSubCount
+    : rawDiffCount;
+
+  return {
+    dibukCount,
+    crackCount,
+    sacredNameAlerts,
+    sacredNameManualVerifyCount,
+    missingExtraCount,
+    rawDiffCount,
+    manualVerifyCount,
+  };
 }

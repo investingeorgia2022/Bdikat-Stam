@@ -11,12 +11,20 @@ export type PaymentProvider = 'stripe' | 'tranzila' | 'cardcom' | 'bog_ipay';
 export type ArbitratorModel = 'gemini-4-hydrogen' | 'gemini-4-neon';
 export type ArbitratorMode = 'live' | 'preview';
 
-export type HalachicVerdict = 'mehadrin' | 'bdieved' | 'needs_repair' | 'rabbi_review' | 'pasul';
+export type HalachicVerdict =
+  | 'mehadrin'
+  | 'provisional_clean'
+  | 'bdieved'
+  | 'needs_repair'
+  | 'rabbi_review'
+  | 'pasul';
 export type VaultVerdict = HalachicVerdict | 'pending';
 
 export type AnomalyType =
   | 'body_dibuk'
   | 'tagin_contact'
+  | 'interline_proximity'
+  | 'ink_fading'
   | 'hefsek_crack'
   | 'internal_touch'
   | 'confusable_form'
@@ -108,6 +116,66 @@ export interface ArbitratorVerdict {
   source: 'gemini_live' | 'offline_preview';
 }
 
+export type HolisticRiskType =
+  | 'interline_proximity'
+  | 'ink_fading'
+  | 'possible_dibuk'
+  | 'possible_crack'
+  | 'shape_check';
+
+export type HolisticRiskSeverity = 'verify_macro' | 'needs_repair' | 'rabbi_review' | 'pasul';
+
+export interface HolisticLayoutAudit {
+  detected_line_count: number;
+  expected_line_count: number;
+  script_style: ScriptStyle;
+  parasha_stuma_valid: boolean;
+  last_line_placement_ok: boolean;
+  top_margin_warning: boolean;
+  sirtut_visible: boolean;
+  sacred_names_verified_count?: number;
+  sacred_names_expected_count?: number;
+  notes_ka?: string;
+}
+
+export interface HolisticLineTranscription {
+  line_number: number; // 1-indexed
+  literal_text: string;
+}
+
+export interface HolisticCriticalWordCheck {
+  line_number: number;
+  word_hebrew: string;
+  expected_spelling: string;
+  observed_spelling: string;
+  status: 'ok' | 'mismatch' | 'unclear';
+  note_ka: string;
+}
+
+export interface HolisticVisualRiskSpot {
+  id?: string;
+  line_number: number;
+  word_hebrew: string;
+  risk_type: HolisticRiskType;
+  severity: HolisticRiskSeverity;
+  note_ka: string;
+  approx_x_pct: number; // 0..100 from left
+  approx_y_pct: number; // 0..100 from top
+}
+
+export interface HolisticAuditResult {
+  layout_audit: HolisticLayoutAudit;
+  literal_line_transcriptions: HolisticLineTranscription[];
+  critical_words_check: HolisticCriticalWordCheck[];
+  visual_risk_spots: HolisticVisualRiskSpot[];
+  model_used: ArbitratorModel;
+  source: 'gemini_live' | 'offline_preview';
+  strips_analyzed: number;
+  summary_ka?: string;
+  service_busy?: boolean;
+  service_notice_ka?: string;
+}
+
 export interface LetterAnomaly {
   id: string;
   inspection_id: string;
@@ -127,6 +195,11 @@ export interface LetterAnomaly {
   sacred_name_word?: string;
   kesidran_irreparable: boolean;
   kesidran_reason_ka?: string;
+  is_advisory?: boolean;
+  is_low_res_advisory?: boolean;
+  advisory_note_ka?: string;
+  interline_gap_px?: number;
+  interline_target_line?: number;
   resolved: boolean;
   composite_384_b64?: string;
   binary_64_b64?: string;
@@ -158,6 +231,7 @@ export interface Inspection {
   certificate_owner_name?: string;
   certificate_item_label?: string;
   certificate_signature_b64?: string | null;
+  holistic_audit_json?: HolisticAuditResult | null;
   created_at: string;
 }
 
@@ -201,6 +275,11 @@ export interface OpticalMetrics {
   readinessScore: number; // 0..100
   engineBackend: 'opencv_wasm' | 'ts_deterministic';
   blockedByGate: boolean;
+  topMarginPx?: number;
+  topMarginWarning?: boolean;
+  fadedLineNumbers?: number[]; // 1-based line numbers with inkContrast <= 0.82 * medianDocContrast
+  fadedLinesNoteKa?: string;
+  medianDocInkContrast?: number;
 }
 
 export interface SegmentedLetter {
@@ -220,9 +299,16 @@ export interface SegmentedLetter {
   internalTouchKind?: 'hei_chet_bridge' | 'closed_loop' | 'double_loop';
   holeConfidence?: number;
   dibukConfidence?: number;
+  dibukBridgePx?: number;
+  dibukValleyDensity?: number;
   visualSimilarity?: number;
   scoreMargin?: number;
-  recognitionSource?: 'onnx' | 'geometric_fallback' | 'gemini_arbitrator';
+  recognitionSource?: 'onnx' | 'geometric_fallback' | 'holistic_audit' | 'gemini_arbitrator';
+  holisticChar?: string;
+  interlineAdvisory?: boolean;
+  interlineGapPx?: number;
+  interlineTargetLine?: number;
+  advisoryNoteKa?: string;
   expectedChar?: string;
   predictedChar: string;
   localConfidence: number;

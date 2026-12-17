@@ -323,6 +323,10 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     },
     verdicts: {
       mehadrin: { label: 'ქაშერ ლემეჰადრინ', hebrew: 'כשר למהדרין' },
+      provisional_clean: {
+        label: 'წინასწარი: აშკარა წუნი არ ჩანს (საჭიროებს გადამოწმებას)',
+        hebrew: 'בדיקה ראשונית — נראה כשר (טעון בדיקה מקרוב / חיה)',
+      },
       bdieved: { label: 'ქაშერ ბედიევედ', hebrew: 'כשר בדיעבד' },
       needs_repair: { label: 'საჭიროებს შესწორებას', hebrew: 'טעון תיקון' },
       rabbi_review: { label: 'რაბინის კითხვა', hebrew: 'שאלת רב' },
@@ -332,6 +336,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     anomalies: {
       body_dibuk: { title: 'ტანის დიბუკი (მელნის შეერთება)', hebrew: 'דיבוק בגוף האות' },
       tagin_contact: { title: 'ტაგინის გვირგვინის შეხება', hebrew: 'נגיעת תגין בלבד' },
+      interline_proximity: { title: 'ხაზთაშორისი სიახლოვე (გამადიდებლით გადამოწმება)', hebrew: 'בדיקה מקרוב (בין שורות)' },
+      ink_fading: { title: 'მელნის სიმკვრივის შემცირება / გაღიავება', hebrew: 'דהיית דיו / בדיקה באור' },
       hefsek_crack: { title: 'ჰეფსეკი / მიკრო-ბზარი', hebrew: 'הפסק / שבר' },
       internal_touch: { title: 'შიდა თვითშეხება (მაგ. ה→ח)', hebrew: 'נגיעה פנימית' },
       confusable_form: { title: 'მსგავსი ასოს რისკი (צורת האות)', hebrew: 'ספק צורת האות' },
@@ -549,6 +555,10 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     },
     verdicts: {
       mehadrin: { label: 'כשר למהדרין', hebrew: 'כשר למהדרין' },
+      provisional_clean: {
+        label: 'בדיקה ראשונית — נראה כשר (טעון בדיקה מקרוב / חיה)',
+        hebrew: 'בדיקה ראשונית — נראה כשר (טעון בדיקה מקרוב / חיה)',
+      },
       bdieved: { label: 'כשר בדיעבד', hebrew: 'כשר בדיעבד' },
       needs_repair: { label: 'טעון תיקון', hebrew: 'טעון תיקון' },
       rabbi_review: { label: 'שאלת רב', hebrew: 'שאלת רב' },
@@ -558,6 +568,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     anomalies: {
       body_dibuk: { title: 'דיבוק בגוף האות', hebrew: 'דיבוק בגוף האות' },
       tagin_contact: { title: 'נגיעת תגין בלבד', hebrew: 'נגיעת תגין בלבד' },
+      interline_proximity: { title: 'קרבה בין שורות (בדיקה מקרוב)', hebrew: 'בדיקה מקרוב (בין שורות)' },
+      ink_fading: { title: 'דהיית דיו / בדיקה באור', hebrew: 'דהיית דיו' },
       hefsek_crack: { title: 'הפסק / סדק דק בדיו', hebrew: 'הפסק / שבר' },
       internal_touch: { title: 'נגיעה פנימית (כגון ה→ח)', hebrew: 'נגיעה פנימית' },
       confusable_form: { title: 'ספק צורת האות', hebrew: 'ספק צורת האות' },
@@ -776,6 +788,10 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     },
     verdicts: {
       mehadrin: { label: 'Kosher Mehadrin', hebrew: 'כשר למהדרין' },
+      provisional_clean: {
+        label: 'Provisional: Visually Clean (Needs Macro/Live Verification)',
+        hebrew: 'בדיקה ראשונית — נראה כשר (טעון בדיקה מקרוב / חיה)',
+      },
       bdieved: { label: "Kosher B'dieved", hebrew: 'כשר בדיעבד' },
       needs_repair: { label: 'Needs Repair', hebrew: 'טעון תיקון' },
       rabbi_review: { label: 'Rabbinic Review', hebrew: 'שאלת רב' },
@@ -785,6 +801,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     anomalies: {
       body_dibuk: { title: 'Body Dibuk (Ink Fusion)', hebrew: 'דיבוק בגוף האות' },
       tagin_contact: { title: 'Tagin-Only Crown Contact', hebrew: 'נגיעת תגין בלבד' },
+      interline_proximity: { title: 'Inter-Line Proximity (Verify with Magnifier)', hebrew: 'בדיקה מקרוב (בין שורות)' },
+      ink_fading: { title: 'Lighter Ink Density / Fading Check', hebrew: 'דהיית דיו' },
       hefsek_crack: { title: 'Hairline Crack / Hefsek', hebrew: 'הפסק / שבר' },
       internal_touch: { title: 'Internal Self-Touch (e.g. ה→ח)', hebrew: 'נגיעה פנימית' },
       confusable_form: { title: 'Confusable Letter Form', hebrew: 'ספק צורת האות' },

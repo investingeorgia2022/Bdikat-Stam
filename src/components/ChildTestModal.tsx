@@ -74,9 +74,12 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
   const [saveToDataset, setSaveToDataset] = useState(defaultSaveActiveLearning);
   const [runningArbitrator, setRunningArbitrator] = useState(false);
   const [arbitratorError, setArbitratorError] = useState<string | null>(null);
+  const [arbitratorBusy, setArbitratorBusy] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const verdict = anomaly.arbitrator_verdict_json;
+  const isSmallCrop = Math.max(anomaly.bbox_json.w, anomaly.bbox_json.h) < 64;
+  const isLowConf = anomaly.local_confidence < 0.5;
 
   const activeImageSrc =
     cropView === 'original'
@@ -104,8 +107,9 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
 
     setRunningArbitrator(true);
     setArbitratorError(null);
+    setArbitratorBusy(false);
     try {
-      const { verdict: fresh, error } = await evaluateSingleLetterBlind(
+      const { verdict: fresh, error, serviceBusy } = await evaluateSingleLetterBlind(
         anomaly,
         scriptStyle,
         arbitratorModel,
@@ -113,6 +117,7 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
       );
       if (error) {
         setArbitratorError(error);
+        setArbitratorBusy(Boolean(serviceBusy));
         return;
       }
       if (fresh) {
@@ -131,6 +136,17 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
                 : fresh.halachic_assessment === 'rabbi_review'
                   ? 'rabbi_review'
                   : 'pasul';
+        const blockAutoPasul =
+          anomaly.is_sacred_name ||
+          fresh.confidence < 0.5 ||
+          (fresh.source === 'offline_preview' &&
+            (isLowConf || isSmallCrop || Boolean(anomaly.is_advisory)));
+        const safeSeverity =
+          anomaly.is_sacred_name
+            ? 'rabbi_review'
+            : mappedSeverity === 'pasul' && blockAutoPasul
+              ? 'rabbi_review'
+              : mappedSeverity;
         const confirmedCleanByArbitrator =
           !anomaly.is_sacred_name &&
           fresh.halachic_assessment === 'kosher' &&
@@ -140,10 +156,16 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
           (!anomaly.expected_char || validBlindChar === anomaly.expected_char);
         onUpdateAnomaly({
           ...anomaly,
-          detected_char: validBlindChar,
+          detected_char: fresh.source === 'gemini_live' ? validBlindChar : anomaly.detected_char,
           second_char: fresh.second_resemblance ?? anomaly.second_char,
           arbitrator_verdict_json: fresh,
-          severity: anomaly.is_sacred_name ? 'rabbi_review' : mappedSeverity,
+          severity: safeSeverity,
+          is_advisory:
+            fresh.source === 'gemini_live' &&
+            fresh.confidence >= 0.5 &&
+            (safeSeverity === 'pasul' || safeSeverity === 'rabbi_review' || safeSeverity === 'needs_repair')
+              ? false
+              : anomaly.is_advisory,
           resolved: confirmedCleanByArbitrator ? true : anomaly.resolved,
         });
         if (STAM_CLASSES.includes(fresh.identified_letter)) {
@@ -171,9 +193,9 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
               : 'pasul'
             : childStatus === 'rabbi_review'
               ? 'rabbi_review'
-              : anomaly.local_confidence < 0.5 &&
+              : (isLowConf || isSmallCrop) &&
                   !anomaly.arbitrator_verdict_json &&
-                  anomaly.anomaly_type === 'hefsek_crack'
+                  anomaly.severity === 'pasul'
                 ? 'rabbi_review'
                 : anomaly.severity;
 
@@ -181,6 +203,10 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
         ...anomaly,
         child_test_status: childStatus,
         severity: nextSeverity,
+        is_advisory:
+          childStatus === 'failed' || childStatus === 'rabbi_review'
+            ? false
+            : anomaly.is_advisory,
         detected_char: verifiedChar === 'DAMAGED' ? anomaly.detected_char : verifiedChar,
         resolved: childStatus === 'passed',
       });
@@ -397,15 +423,15 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
                 <span className="text-[#1C1917] dark:text-[#F8F5EE] font-medium break-words">
                   {t.anomalies[anomaly.anomaly_type].title}
                 </span>
-                {anomaly.local_confidence < 0.5 &&
+                {(isLowConf || isSmallCrop || anomaly.is_advisory) &&
                   !verdict &&
                   anomaly.child_test_status === 'pending' && (
-                    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-violet-500/12 border border-violet-500/30 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-medium text-amber-800 dark:text-amber-300">
                       {lang === 'ka'
-                        ? 'დაბალი სიზუსტე (<50%) · გადამოწმება'
+                        ? `${isLowConf ? '<50%' : ''}${isLowConf && isSmallCrop ? ' · ' : ''}${isSmallCrop ? '<64px' : ''} · გადამოწმება (בדיקה מקרוב)`
                         : lang === 'he'
-                          ? 'ביטחון נמוך (<50%) · לאימות'
-                          : 'Low conf (<50%) · Review'}
+                          ? `${isLowConf ? '<50%' : ''}${isLowConf && isSmallCrop ? ' · ' : ''}${isSmallCrop ? '<64px' : ''} · בדיקה מקרוב`
+                          : `${isLowConf ? '<50%' : ''}${isLowConf && isSmallCrop ? ' · ' : ''}${isSmallCrop ? '<64px' : ''} · Manual Verify`}
                     </span>
                   )}
               </div>
@@ -432,14 +458,37 @@ export const ChildTestModal: React.FC<ChildTestModalProps> = ({
               </div>
 
               {arbitratorError && (
-                <div className="p-2.5 rounded-md bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-300 mb-2 space-y-1.5">
+                <div
+                  className={`p-2.5 rounded-md border text-xs mb-2 space-y-1.5 ${
+                    arbitratorBusy
+                      ? 'bg-amber-500/10 border-amber-500/35 text-amber-900 dark:text-amber-200'
+                      : 'bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300'
+                  }`}
+                >
                   <div>{arbitratorError}</div>
-                  <button
-                    onClick={() => handleRunBlindArbitrator('preview')}
-                    className="underline font-medium hover:opacity-80"
-                  >
-                    {t.studio.runOfflinePreview}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {arbitratorBusy && (
+                      <button
+                        type="button"
+                        onClick={() => handleRunBlindArbitrator('live')}
+                        disabled={runningArbitrator}
+                        className="underline font-semibold hover:opacity-80"
+                      >
+                        {lang === 'ka'
+                          ? 'ხელახლა ცდა (Live)'
+                          : lang === 'he'
+                            ? 'נסה שוב (Live)'
+                            : 'Retry Live'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleRunBlindArbitrator('preview')}
+                      className="underline font-medium hover:opacity-80"
+                    >
+                      {t.studio.runOfflinePreview}
+                    </button>
+                  </div>
                 </div>
               )}
 

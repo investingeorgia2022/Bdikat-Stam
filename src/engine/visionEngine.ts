@@ -703,14 +703,22 @@ interface GroupedBox {
 
 /**
  * Fast O(K log K) spatial sweep + Disjoint-Set Union grouping for multi-part STAM letters
- * (ה, ק, Tagin crowns, or horizontally split strokes). Replaces the old O(K^3) restart loop.
+ * (ה, ק, Tagin crowns, or small detached strokes).
+ *
+ * CRITICAL GUARD against over-merging (e.g., "על" false Dibuk):
+ * - NEVER merges two full-height letter bodies (both having height >= 0.65 * medianH
+ *   and substantial ink mass), even if an ascender (ל) overhangs horizontally above its neighbor (ע).
+ * - ONLY allows merging when the smaller component is genuinely a sub-part
+ *   (area < 0.42 * largerArea OR height < 0.60 * medianH) AND its horizontal center
+ *   lies strictly inside the parent roof/body span.
  */
 function groupMultiPartComponentsFast(
   rawComps: RawComponent[],
   dynamicHorizSlack: number,
   dynamicTaginNarrowW: number,
   dynamicMaxGapY: number,
-  dynamicMaxMergedH: number
+  dynamicMaxMergedH: number,
+  medianH: number
 ): GroupedBox[] {
   const n = rawComps.length;
   if (n === 0) return [];
@@ -732,44 +740,85 @@ function groupMultiPartComponentsFast(
     return root;
   };
 
-  // Track cluster bounding boxes to prevent runaway transitive vertical chaining across lines
+  // Track cluster bounding boxes & total ink areas to prevent runaway merging of adjacent full letters
   const cMinX = new Int32Array(n);
   const cMaxX = new Int32Array(n);
   const cMinY = new Int32Array(n);
   const cMaxY = new Int32Array(n);
+  const cArea = new Int32Array(n);
   for (let i = 0; i < n; i++) {
     cMinX[i] = sorted[i].minX;
     cMaxX[i] = sorted[i].maxX;
     cMinY[i] = sorted[i].minY;
     cMaxY[i] = sorted[i].maxY;
+    cArea[i] = sorted[i].area;
   }
+
+  const fullBodyMinH = Math.max(12, medianH * 0.65);
+  const subPartMaxH = Math.max(10, medianH * 0.6);
+  const substantialMass = Math.max(42, Math.round(medianH * medianH * 0.09));
+  const roofSlack = Math.max(1, Math.min(3, Math.round(dynamicHorizSlack * 0.45)));
 
   for (let i = 0; i < n; i++) {
     const a = sorted[i];
     const xLimit = a.maxX + dynamicHorizSlack;
     for (let j = i + 1; j < n; j++) {
       const b = sorted[j];
-      if (b.minX > xLimit) break; // Spatial pruning!
+      if (b.minX > xLimit) break; // Spatial pruning
 
       const ra = find(i);
       const rb = find(j);
       if (ra === rb) continue;
 
-      const overlapX = Math.min(cMaxX[ra], cMaxX[rb]) - Math.max(cMinX[ra], cMinX[rb]);
-      const minW = Math.min(cMaxX[ra] - cMinX[ra] + 1, cMaxX[rb] - cMinX[rb] + 1);
+      const hA = cMaxY[ra] - cMinY[ra] + 1;
+      const hB = cMaxY[rb] - cMinY[rb] + 1;
+      const areaA = cArea[ra];
+      const areaB = cArea[rb];
+
+      // HARD GUARD: Never merge two full-height letter bodies (prevents על, שר, מא, הד, לט, אר over-merging)
+      if (
+        hA >= fullBodyMinH &&
+        hB >= fullBodyMinH &&
+        areaA >= substantialMass &&
+        areaB >= substantialMass
+      ) {
+        continue;
+      }
+
       const gapY = Math.max(0, Math.max(cMinY[ra] - cMaxY[rb], cMinY[rb] - cMaxY[ra]));
       const mergedH = Math.max(cMaxY[ra], cMaxY[rb]) - Math.min(cMinY[ra], cMinY[rb]) + 1;
+      if (gapY >= dynamicMaxGapY || mergedH >= dynamicMaxMergedH) continue;
 
+      // Identify smaller candidate sub-part vs parent letter body
+      const small = areaA <= areaB ? ra : rb;
+      const large = small === ra ? rb : ra;
+      const smallArea = cArea[small];
+      const largeArea = cArea[large];
+      const smallH = cMaxY[small] - cMinY[small] + 1;
+      const smallW = cMaxX[small] - cMinX[small] + 1;
+
+      const isGenuineSubPart =
+        smallArea < largeArea * 0.42 || smallH < subPartMaxH;
+      if (!isGenuineSubPart) continue;
+
+      // Horizontal center of sub-part must lie strictly inside the parent roof/body span
+      const smallCenterX = (cMinX[small] + cMaxX[small]) * 0.5;
+      const centerInsideParent =
+        smallCenterX >= cMinX[large] - roofSlack &&
+        smallCenterX <= cMaxX[large] + roofSlack;
+      if (!centerInsideParent) continue;
+
+      const overlapX = Math.min(cMaxX[ra], cMaxX[rb]) - Math.max(cMinX[ra], cMinX[rb]);
       const horizAligned =
-        overlapX > -dynamicHorizSlack && (overlapX > minW * 0.24 || minW < dynamicTaginNarrowW);
-      const vertClose = gapY < dynamicMaxGapY && mergedH < dynamicMaxMergedH;
+        overlapX > 0 || (overlapX > -roofSlack && smallW < dynamicTaginNarrowW);
 
-      if (horizAligned && vertClose) {
+      if (horizAligned) {
         parent[rb] = ra;
         cMinX[ra] = Math.min(cMinX[ra], cMinX[rb]);
         cMaxX[ra] = Math.max(cMaxX[ra], cMaxX[rb]);
         cMinY[ra] = Math.min(cMinY[ra], cMinY[rb]);
         cMaxY[ra] = Math.max(cMaxY[ra], cMaxY[rb]);
+        cArea[ra] = areaA + areaB;
       }
     }
   }
@@ -804,6 +853,302 @@ function groupMultiPartComponentsFast(
   }
 
   return Array.from(map.values());
+}
+
+/**
+ * Vertical Projection Valley Splitter for wide components (w > 1.40 * medianW on low-res <52px,
+ * or w > 1.45 * medianW on high-res).
+ * - Splits false binarization kisses (0–1px edge touch) and top-25% ascender overhangs
+ *   (such as ל overhanging ע).
+ * - When medianH < 52px (full-page shot), applies a 1px vertical morphological opening check on
+ *   wide >1.4x components so 1–2px horizontal thresholding bridges between tight pairs (על, מא)
+ *   split cleanly without breaking thick single-letter strokes (ש, מ, ת).
+ */
+function splitOvermergedGroupsByValley(
+  groups: GroupedBox[],
+  binary: Uint8Array,
+  componentMap: Int32Array,
+  w: number,
+  h: number,
+  medianW: number,
+  medianH: number,
+  initialNextCompId: number
+): GroupedBox[] {
+  let nextCompId = initialNextCompId;
+  const output: GroupedBox[] = [];
+  const isLowRes = medianH > 0 && medianH < 52;
+  const widthFactor = isLowRes ? 1.38 : 1.45;
+  const minSplitW = Math.max(20, Math.round(medianW * widthFactor));
+  const maxSplitW = Math.max(120, Math.round(medianW * 4.2));
+  const minHalfW = Math.max(6, Math.round(medianW * 0.24));
+
+  const trySplitBox = (g: GroupedBox, depth: number): void => {
+    const boxW = g.maxX - g.minX + 1;
+    const boxH = g.maxY - g.minY + 1;
+    if (depth >= 2 || boxW <= minSplitW || boxW > maxSplitW || boxH < Math.max(12, medianH * 0.35)) {
+      output.push(g);
+      return;
+    }
+
+    const allowedIds = new Set<number>(g.componentIds);
+    // Focus vertical projection on the middle 65% of letter height (skipping top 25% where ל overhangs ע)
+    const bodyTopY = Math.min(g.maxY, g.minY + Math.floor(boxH * 0.25));
+    const bodyBotY = Math.max(bodyTopY, g.minY + Math.ceil(boxH * 0.9));
+    const bodyBandH = Math.max(1, bodyBotY - bodyTopY + 1);
+
+    const bodyColCount = new Int32Array(boxW);
+    const openedBodyColCount = new Int32Array(boxW);
+    const fullColCount = new Int32Array(boxW);
+    const maxContigBodyRun = new Int32Array(boxW);
+    let totalBodyInk = 0;
+
+    for (let dx = 0; dx < boxW; dx++) {
+      const px = g.minX + dx;
+      let fullCnt = 0;
+      let bodyCnt = 0;
+      let openedCnt = 0;
+      let currRun = 0;
+      let maxRun = 0;
+      for (let py = g.minY; py <= g.maxY; py++) {
+        const idx = py * w + px;
+        if (binary[idx] && allowedIds.has(componentMap[idx])) {
+          fullCnt++;
+          if (py >= bodyTopY && py <= bodyBotY) {
+            bodyCnt++;
+            currRun++;
+            if (currRun > maxRun) maxRun = currRun;
+            // 1px vertical opening survival test: pixel survives 1px vertical erosion only if
+            // both upper and lower vertical neighbors are also ink (removes 1–2px horizontal kiss bridges)
+            if (isLowRes && py > 0 && py + 1 < h) {
+              const upIdx = (py - 1) * w + px;
+              const dnIdx = (py + 1) * w + px;
+              if (
+                binary[upIdx] &&
+                allowedIds.has(componentMap[upIdx]) &&
+                binary[dnIdx] &&
+                allowedIds.has(componentMap[dnIdx])
+              ) {
+                openedCnt++;
+              }
+            }
+          } else {
+            currRun = 0;
+          }
+        } else {
+          currRun = 0;
+        }
+      }
+      fullColCount[dx] = fullCnt;
+      bodyColCount[dx] = bodyCnt;
+      openedBodyColCount[dx] = openedCnt;
+      maxContigBodyRun[dx] = maxRun;
+      totalBodyInk += bodyCnt;
+    }
+
+    if (totalBodyInk < 28) {
+      output.push(g);
+      return;
+    }
+
+    // Prefix sums of body ink so we ensure both halves carry substantial letter mass
+    const prefixBody = new Int32Array(boxW);
+    let acc = 0;
+    for (let dx = 0; dx < boxW; dx++) {
+      acc += bodyColCount[dx];
+      prefixBody[dx] = acc;
+    }
+
+    const searchStart = Math.max(minHalfW, Math.floor(boxW * 0.2));
+    const searchEnd = Math.min(boxW - minHalfW - 1, Math.ceil(boxW * 0.8));
+    if (searchStart > searchEnd) {
+      output.push(g);
+      return;
+    }
+
+    let bestDx = -1;
+    let bestScore = Infinity;
+    for (let dx = searchStart; dx <= searchEnd; dx++) {
+      const leftInk = dx > 0 ? prefixBody[dx - 1] : 0;
+      const rightInk = totalBodyInk - prefixBody[dx];
+      if (leftInk < totalBodyInk * 0.18 || rightInk < totalBodyInk * 0.18) continue;
+      if (leftInk < 14 || rightInk < 14) continue;
+
+      // Prefer 0-body-ink valleys (overhang only) or 1px/opened-0px kiss valleys over thicker ink columns
+      const score =
+        bodyColCount[dx] * 100 +
+        openedBodyColCount[dx] * 60 +
+        maxContigBodyRun[dx] * 35 +
+        fullColCount[dx] * 2 +
+        Math.abs(dx - boxW * 0.5) * 0.15;
+      if (score < bestScore) {
+        bestScore = score;
+        bestDx = dx;
+      }
+    }
+
+    if (bestDx < 0) {
+      output.push(g);
+      return;
+    }
+
+    // Verify surrounding peaks so we don't split a wide single letter (like ש or ת) at a thin inner stroke
+    let leftPeak = 0;
+    for (let dx = 0; dx < bestDx; dx++) {
+      if (bodyColCount[dx] > leftPeak) leftPeak = bodyColCount[dx];
+    }
+    let rightPeak = 0;
+    for (let dx = bestDx + 1; dx < boxW; dx++) {
+      if (bodyColCount[dx] > rightPeak) rightPeak = bodyColCount[dx];
+    }
+
+    const valleyBody = bodyColCount[bestDx];
+    const valleyOpened = openedBodyColCount[bestDx];
+    const valleyRun = maxContigBodyRun[bestDx];
+    const valleyFull = fullColCount[bestDx];
+    // Measure narrow valley width (contiguous columns around bestDx with low body ink)
+    let valleySpanPx = 1;
+    for (let dx = bestDx - 1; dx >= searchStart && bodyColCount[dx] <= Math.max(2, valleyBody); dx--) {
+      valleySpanPx++;
+    }
+    for (let dx = bestDx + 1; dx <= searchEnd && bodyColCount[dx] <= Math.max(2, valleyBody); dx++) {
+      valleySpanPx++;
+    }
+
+    const isOverhangOnlyValley = valleyBody === 0 && leftPeak >= 3 && rightPeak >= 3;
+    const isOnePxBinarizationKiss =
+      valleyBody <= 1 && valleyRun <= 1 && leftPeak >= 4 && rightPeak >= 4;
+    // Low-resolution 1px vertical opening split & narrow-valley (<28% middle-band height) split:
+    // cleanly separates tight pairs (על, מא, שר) on full-page shots (<52px) without splitting thick single letters (ש, מ, ת)
+    const isLowResVerticalOpeningSplit =
+      isLowRes &&
+      valleyOpened === 0 &&
+      valleyBody <= 2 &&
+      valleyRun <= 2 &&
+      valleyFull <= 4 &&
+      leftPeak >= 5 &&
+      rightPeak >= 5;
+    const isLowResNarrowValleySplit =
+      isLowRes &&
+      valleySpanPx <= 3 &&
+      valleyBody < bodyBandH * 0.28 &&
+      valleyRun <= Math.max(2, Math.floor(bodyBandH * 0.22)) &&
+      valleyBody <= Math.min(leftPeak, rightPeak) * 0.42 &&
+      leftPeak >= Math.max(5, Math.round(bodyBandH * 0.36)) &&
+      rightPeak >= Math.max(5, Math.round(bodyBandH * 0.36));
+
+    if (
+      !isOverhangOnlyValley &&
+      !isOnePxBinarizationKiss &&
+      !isLowResVerticalOpeningSplit &&
+      !isLowResNarrowValleySplit
+    ) {
+      output.push(g);
+      return;
+    }
+
+    // Relabel componentMap inside g's bbox into two cleanly isolated component IDs
+    const splitX = g.minX + bestDx;
+    const leftId = nextCompId++;
+    const rightId = nextCompId++;
+
+    let lMinX = g.maxX;
+    let lMaxX = g.minX;
+    let lMinY = g.maxY;
+    let lMaxY = g.minY;
+    let lArea = 0;
+
+    let rMinX = g.maxX;
+    let rMaxX = g.minX;
+    let rMinY = g.maxY;
+    let rMaxY = g.minY;
+    let rArea = 0;
+
+    for (let py = g.minY; py <= g.maxY; py++) {
+      const rOff = py * w;
+      for (let px = g.minX; px <= g.maxX; px++) {
+        const idx = rOff + px;
+        if (!binary[idx] || !allowedIds.has(componentMap[idx])) continue;
+        if (px < splitX) {
+          componentMap[idx] = leftId;
+          lArea++;
+          if (px < lMinX) lMinX = px;
+          if (px > lMaxX) lMaxX = px;
+          if (py < lMinY) lMinY = py;
+          if (py > lMaxY) lMaxY = py;
+        } else {
+          componentMap[idx] = rightId;
+          rArea++;
+          if (px < rMinX) rMinX = px;
+          if (px > rMaxX) rMaxX = px;
+          if (py < rMinY) rMinY = py;
+          if (py > rMaxY) rMaxY = py;
+        }
+      }
+    }
+
+    if (lArea < 16 || rArea < 16) {
+      // Revert if split produced a degenerate fragment
+      const restoreId = g.componentIds[0] ?? leftId;
+      for (let py = g.minY; py <= g.maxY; py++) {
+        const rOff = py * w;
+        for (let px = g.minX; px <= g.maxX; px++) {
+          const idx = rOff + px;
+          if (componentMap[idx] === leftId || componentMap[idx] === rightId) {
+            componentMap[idx] = restoreId;
+          }
+        }
+      }
+      output.push(g);
+      return;
+    }
+
+    const leftRaw: RawComponent = {
+      id: leftId,
+      minX: lMinX,
+      minY: lMinY,
+      maxX: lMaxX,
+      maxY: lMaxY,
+      area: lArea,
+    };
+    const rightRaw: RawComponent = {
+      id: rightId,
+      minX: rMinX,
+      minY: rMinY,
+      maxX: rMaxX,
+      maxY: rMaxY,
+      area: rArea,
+    };
+
+    const leftBox: GroupedBox = {
+      minX: lMinX,
+      minY: lMinY,
+      maxX: lMaxX,
+      maxY: lMaxY,
+      area: lArea,
+      parts: 1,
+      componentIds: [leftId],
+      subBoxes: [leftRaw],
+    };
+    const rightBox: GroupedBox = {
+      minX: rMinX,
+      minY: rMinY,
+      maxX: rMaxX,
+      maxY: rMaxY,
+      area: rArea,
+      parts: 1,
+      componentIds: [rightId],
+      subBoxes: [rightRaw],
+    };
+
+    trySplitBox(leftBox, depth + 1);
+    trySplitBox(rightBox, depth + 1);
+  };
+
+  for (const g of groups) {
+    trySplitBox(g, 0);
+  }
+
+  return output;
 }
 
 interface TopologyAnalysisResult {
@@ -2094,14 +2439,15 @@ export async function runStage1And2Async(
   const dynamicHorizSlack = Math.max(3, Math.round(rawMedianH * 0.08));
   const dynamicTaginNarrowW = Math.max(12, Math.round(rawMedianH * 0.28));
 
-  // Fast O(K log K) Union-Find spatial grouping
+  // Fast O(K log K) Union-Find spatial grouping (strictly protects full-height neighbor letters)
   tracer?.startPhase('Stage 2: Spatial Grouping');
   const groups = groupMultiPartComponentsFast(
     rawComps,
     dynamicHorizSlack,
     dynamicTaginNarrowW,
     dynamicMaxGapY,
-    dynamicMaxMergedH
+    dynamicMaxMergedH,
+    rawMedianH
   );
 
   // Dynamic noise filter scaled to rawMedianH (preserves narrow Yod/Vav while dropping dust/outliers)
@@ -2110,6 +2456,106 @@ export async function runStage1And2Async(
   let validGroups = groups.filter(
     (g) => g.maxY - g.minY + 1 >= minValidH && g.area >= minValidArea
   );
+
+  // Preliminary width/height estimate for vertical projection valley splitting
+  const preHeights = validGroups.map((g) => g.maxY - g.minY + 1).sort((a, b) => a - b);
+  const preMedianH = preHeights.length > 0 ? preHeights[Math.floor(preHeights.length / 2)] : rawMedianH;
+  const preWidths = validGroups.map((g) => g.maxX - g.minX + 1).sort((a, b) => a - b);
+  const preStdWidths = preWidths.filter((bw) => bw >= Math.max(14, preMedianH * 0.34));
+  const preWidthPool = preStdWidths.length >= 4 ? preStdWidths : preWidths;
+  const preMedianW = preWidthPool.length > 0 ? preWidthPool[Math.floor(preWidthPool.length / 2)] : 36;
+
+  // Split binarization kisses (0-1px), top-25% ascender overhangs (ל over ע), and low-res narrow valley bridges
+  const maxRawId = rawComps.reduce((maxId, c) => (c.id > maxId ? c.id : maxId), 0);
+  validGroups = splitOvermergedGroupsByValley(
+    validGroups,
+    binary,
+    componentMap,
+    w,
+    h,
+    preMedianW,
+    preMedianH,
+    maxRawId + 1
+  );
+
+  // Absorb Orphan Tagin / Micro-Fragments BEFORE Line Counting so stray crowns/dots above or beside
+  // a full-height letter (e.g. between מ and ע in שמע) never spawn phantom standalone glyphs or extra lines.
+  if (validGroups.length >= 6) {
+    const areasSorted = validGroups.map((g) => g.area).sort((a, b) => a - b);
+    const medianArea = areasSorted[Math.floor(areasSorted.length / 2)] || 120;
+    const absorbMaxArea = medianArea * 0.22;
+    const absorbMaxH = preMedianH * 0.45;
+    const absorbMaxW = Math.max(10, preMedianW * 0.65);
+    const parentMinH = Math.max(12, preMedianH * 0.65);
+    const parentMinArea = medianArea * 0.35;
+    const maxVertGap = Math.max(6, preMedianH * 0.35);
+    const sideSlack = Math.max(3, preMedianW * 0.15);
+
+    const absorbed = new Set<number>();
+    for (let i = 0; i < validGroups.length; i++) {
+      const frag = validGroups[i];
+      const fragH = frag.maxY - frag.minY + 1;
+      const fragW = frag.maxX - frag.minX + 1;
+      const isTinyFrag =
+        (frag.area < absorbMaxArea || fragH < absorbMaxH) &&
+        fragW <= absorbMaxW &&
+        fragH < preMedianH * 0.62;
+      if (!isTinyFrag) continue;
+
+      const fragCx = (frag.minX + frag.maxX) * 0.5;
+      const fragCy = (frag.minY + frag.maxY) * 0.5;
+
+      let bestParentIdx = -1;
+      let bestDist = Infinity;
+
+      for (let j = 0; j < validGroups.length; j++) {
+        if (i === j || absorbed.has(j)) continue;
+        const p = validGroups[j];
+        const pH = p.maxY - p.minY + 1;
+        if (pH < parentMinH || p.area < parentMinArea) continue;
+
+        // Horizontal center must lie within [parent.x - 0.15*medianW, parent.x + parent.w + 0.15*medianW]
+        if (fragCx < p.minX - sideSlack || fragCx > p.maxX + sideSlack) continue;
+
+        const vertGap = Math.max(0, Math.max(p.minY - frag.maxY, frag.minY - p.maxY));
+        if (vertGap > maxVertGap) continue;
+
+        // Protect real standalone Yod (י) sitting cleanly beside a letter body on the line:
+        // if fragment center is outside the parent's X span, require it to sit in the upper crown zone
+        // or be ultra-tiny (<12% median area).
+        const strictlyInsideX = fragCx >= p.minX && fragCx <= p.maxX;
+        const inUpperCrownZone = fragCy <= p.minY + pH * 0.4;
+        if (!strictlyInsideX && !inUpperCrownZone && frag.area >= medianArea * 0.12) {
+          continue;
+        }
+
+        const pCx = (p.minX + p.maxX) * 0.5;
+        const dist = vertGap * 1.4 + Math.abs(fragCx - pCx) * 0.5;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestParentIdx = j;
+        }
+      }
+
+      if (bestParentIdx >= 0) {
+        const p = validGroups[bestParentIdx];
+        p.minX = Math.min(p.minX, frag.minX);
+        p.minY = Math.min(p.minY, frag.minY);
+        p.maxX = Math.max(p.maxX, frag.maxX);
+        p.maxY = Math.max(p.maxY, frag.maxY);
+        p.area += frag.area;
+        p.parts += frag.parts;
+        p.componentIds.push(...frag.componentIds);
+        p.subBoxes.push(...frag.subBoxes);
+        absorbed.add(i);
+      }
+    }
+
+    if (absorbed.size > 0) {
+      validGroups = validGroups.filter((_, idx) => !absorbed.has(idx));
+    }
+  }
+
   if (validGroups.length > MAX_LETTERS_PER_FRAME) {
     // Score groups by proximity to typical letter height instead of raw area so narrow letters (י, ו) aren't dropped first
     validGroups = [...validGroups]
@@ -2196,34 +2642,454 @@ export async function runStage1And2Async(
     };
   }
 
-  // 6. Line Clustering (top-to-bottom) + Strict RTL Ordering (right-to-left within each line)
-  const lineGroups: GroupedBox[][] = [];
-  const sortedByY = [...validGroups].sort(
-    (a, b) => (a.minY + a.maxY) / 2 - (b.minY + b.maxY) / 2
-  );
-  const lineTolerance = Math.max(24, medianH * 0.72);
+  // 6. Curved-Parchment Line Clustering via Right-to-Left Local Neighbor Y-Tracking
+  // Tracks gentle parchment curl/arch across each line from right to left so a slightly curved
+  // 22-line Mezuzah clusters cleanly into 22 lines instead of splitting into 23L.
+  interface TrackedLine {
+    boxes: GroupedBox[];
+    tailY: number;
+    tailX: number;
+    minX: number;
+    maxX: number;
+  }
 
-  for (const g of sortedByY) {
-    const cy = (g.minY + g.maxY) / 2;
-    let matchedLine: GroupedBox[] | undefined;
-    for (let li = 0; li < lineGroups.length; li++) {
-      const line = lineGroups[li];
-      let sumY = 0;
-      for (let k = 0; k < line.length; k++) sumY += (line[k].minY + line[k].maxY) / 2;
-      if (Math.abs(sumY / line.length - cy) < lineTolerance) {
-        matchedLine = line;
+  const effMedianH = Math.max(16, medianH || rawMedianH || 36);
+  const effMedianW = Math.max(12, medianW || 28);
+  const trackedLines: TrackedLine[] = [];
+
+  // Process letters strictly right-to-left (highest center X first) to follow Hebrew writing curves naturally
+  const sortedRtl = [...validGroups].sort(
+    (a, b) => (b.minX + b.maxX) * 0.5 - (a.minX + a.maxX) * 0.5
+  );
+
+  const nearLocalTol = Math.max(18, effMedianH * 0.62);
+  const farGapTol = Math.max(15, effMedianH * 0.52);
+  const bodyBandHalf = effMedianH * 0.55;
+
+  for (const g of sortedRtl) {
+    const cx = (g.minX + g.maxX) * 0.5;
+    const cy = (g.minY + g.maxY) * 0.5;
+    const bh = g.maxY - g.minY + 1;
+    const isNormalGlyph = bh >= effMedianH * 0.48 && bh <= effMedianH * 1.42;
+
+    let bestIdx = -1;
+    let bestScore = Infinity;
+
+    for (let li = 0; li < trackedLines.length; li++) {
+      const line = trackedLines[li];
+      const dxFromTail = Math.max(0, line.tailX - cx);
+      const tol = dxFromTail <= effMedianW * 7 ? nearLocalTol : farGapTol;
+      const dy = Math.abs(cy - line.tailY);
+
+      // Also check vertical band overlap so tall ascenders (ל) and deep descenders (ך, ק) stay on their true line
+      const bandTop = line.tailY - bodyBandHalf;
+      const bandBot = line.tailY + bodyBandHalf;
+      const vertOverlap = Math.min(g.maxY, bandBot) - Math.max(g.minY, bandTop);
+      const strongVertOverlap = vertOverlap >= Math.min(bh, effMedianH) * 0.42;
+
+      if (dy <= tol || (strongVertOverlap && dy <= effMedianH * 0.92)) {
+        // Favor closest local Y, with tiny preference for horizontally adjacent tail
+        const score = dy + Math.min(dxFromTail, effMedianW * 12) * 0.015;
+        if (score < bestScore) {
+          bestScore = score;
+          bestIdx = li;
+        }
+      }
+    }
+
+    if (bestIdx >= 0) {
+      const line = trackedLines[bestIdx];
+      line.boxes.push(g);
+      line.tailX = Math.min(line.tailX, cx);
+      line.minX = Math.min(line.minX, g.minX);
+      line.maxX = Math.max(line.maxX, g.maxX);
+      // Smoothly update local trailing Y using normal-height letters so ascenders/descenders don't jerk the baseline
+      if (isNormalGlyph) {
+        const clampedDelta = Math.max(-effMedianH * 0.35, Math.min(effMedianH * 0.35, cy - line.tailY));
+        line.tailY = line.tailY + clampedDelta * 0.38;
+      } else {
+        const clampedDelta = Math.max(-effMedianH * 0.12, Math.min(effMedianH * 0.12, cy - line.tailY));
+        line.tailY = line.tailY + clampedDelta * 0.15;
+      }
+    } else {
+      trackedLines.push({
+        boxes: [g],
+        tailY: cy,
+        tailX: cx,
+        minX: g.minX,
+        maxX: g.maxX,
+      });
+    }
+  }
+
+  // Helper: compute median center-Y of a line
+  const medianLineY = (boxes: GroupedBox[]): number => {
+    const ys = boxes.map((b) => (b.minY + b.maxY) * 0.5).sort((a, b) => a - b);
+    return ys[Math.floor(ys.length / 2)] ?? 0;
+  };
+
+  // Sort tracked lines top-to-bottom
+  trackedLines.sort((a, b) => medianLineY(a.boxes) - medianLineY(b.boxes));
+
+  // Post-pass 1: Reunite curved lines split across a wide gap (disjoint X-spans whose nearest endpoints share local Y)
+  const majorYs = trackedLines
+    .filter((l) => l.boxes.length >= 4)
+    .map((l) => medianLineY(l.boxes));
+  const pitches: number[] = [];
+  for (let i = 1; i < majorYs.length; i++) {
+    const p = majorYs[i] - majorYs[i - 1];
+    if (p > effMedianH * 0.85) pitches.push(p);
+  }
+  pitches.sort((a, b) => a - b);
+  const medianPitch = pitches.length > 0 ? pitches[Math.floor(pitches.length / 2)] : effMedianH * 1.55;
+
+  const localYOfLineNearX = (boxes: GroupedBox[], targetX: number): number => {
+    let bestY = medianLineY(boxes);
+    let bestDx = Infinity;
+    for (const b of boxes) {
+      const bx = (b.minX + b.maxX) * 0.5;
+      const d = Math.abs(bx - targetX);
+      if (d < bestDx) {
+        bestDx = d;
+        bestY = (b.minY + b.maxY) * 0.5;
+      }
+    }
+    return bestY;
+  };
+
+  // Fit a gentle damped quadratic/linear baseline curve y(x) across a line's normal-height letters
+  // so curved bottom-left/top-right parchment edges stay attached to their true line (24L -> exact 22L).
+  const fitBaselineCurve = (boxes: GroupedBox[]): ((x: number) => number) => {
+    const normals = boxes.filter((b) => {
+      const bh = b.maxY - b.minY + 1;
+      return bh >= effMedianH * 0.45 && bh <= effMedianH * 1.48;
+    });
+    const pts = (normals.length >= 3 ? normals : boxes).map((b) => ({
+      x: (b.minX + b.maxX) * 0.5,
+      y: (b.minY + b.maxY) * 0.5,
+    }));
+    const nPts = pts.length;
+    if (nPts === 0) return () => 0;
+    if (nPts === 1) {
+      const y0 = pts[0].y;
+      return () => y0;
+    }
+
+    const xMin = Math.min(...pts.map((p) => p.x));
+    const xMax = Math.max(...pts.map((p) => p.x));
+    const xMid = (xMin + xMax) * 0.5;
+    const halfSpan = Math.max(effMedianW * 2, (xMax - xMin) * 0.5);
+
+    if (nPts < 7) {
+      // Damped linear regression y = b*u + c
+      let sU = 0;
+      let sY = 0;
+      let sUU = 0;
+      let sUY = 0;
+      for (const p of pts) {
+        const u = (p.x - xMid) / halfSpan;
+        sU += u;
+        sY += p.y;
+        sUU += u * u;
+        sUY += u * p.y;
+      }
+      const denom = nPts * (sUU + 0.35) - sU * sU;
+      const b = Math.abs(denom) > 1e-6 ? (nPts * sUY - sU * sY) / denom : 0;
+      const c = (sY - b * sU) / nPts;
+      return (x: number) => {
+        const u = Math.max(-1.6, Math.min(1.6, (x - xMid) / halfSpan));
+        return b * u + c;
+      };
+    }
+
+    // Damped quadratic fit y = a*u^2 + b*u + c (3x3 normal equations with ridge regularization on curvature a)
+    let s0 = nPts;
+    let s1 = 0;
+    let s2 = 0;
+    let s3 = 0;
+    let s4 = 0;
+    let sy0 = 0;
+    let sy1 = 0;
+    let sy2 = 0;
+    for (const p of pts) {
+      const u = (p.x - xMid) / halfSpan;
+      const u2 = u * u;
+      s1 += u;
+      s2 += u2;
+      s3 += u2 * u;
+      s4 += u2 * u2;
+      sy0 += p.y;
+      sy1 += u * p.y;
+      sy2 += u2 * p.y;
+    }
+    // Small ridge damping on curvature (a) and slope (b) prevents edge oscillation
+    const m00 = s0;
+    const m01 = s1;
+    const m02 = s2;
+    const m11 = s2 + 0.25;
+    const m12 = s3;
+    const m22 = s4 + 0.85;
+
+    const det =
+      m00 * (m11 * m22 - m12 * m12) -
+      m01 * (m01 * m22 - m12 * m02) +
+      m02 * (m01 * m12 - m11 * m02);
+
+    if (Math.abs(det) < 1e-6) {
+      const avgY = sy0 / nPts;
+      return () => avgY;
+    }
+
+    const c =
+      (sy0 * (m11 * m22 - m12 * m12) -
+        m01 * (sy1 * m22 - m12 * sy2) +
+        m02 * (sy1 * m12 - m11 * sy2)) /
+      det;
+    const b =
+      (m00 * (sy1 * m22 - m12 * sy2) -
+        sy0 * (m01 * m22 - m12 * m02) +
+        m02 * (m01 * sy2 - sy1 * m02)) /
+      det;
+    const a =
+      (m00 * (m11 * sy2 - sy1 * m12) -
+        m01 * (m01 * sy2 - sy1 * m02) +
+        sy0 * (m01 * m12 - m11 * m02)) /
+      det;
+
+    return (x: number) => {
+      const u = Math.max(-1.45, Math.min(1.45, (x - xMid) / halfSpan));
+      return a * u * u + b * u + c;
+    };
+  };
+
+  // Post-pass 1: Merge sparse micro-line fragments (<= 5 letters) and disjoint curved halves
+  // whose endpoints align smoothly with an adjacent major line's extrapolated baseline curve (within 0.75 * effMedianH)
+  let mergedAny = true;
+  while (mergedAny && trackedLines.length > 1) {
+    mergedAny = false;
+    trackedLines.sort((a, b) => medianLineY(a.boxes) - medianLineY(b.boxes));
+
+    // Step 1a: Try absorbing any sparse fragment (<= 5 letters) into its best-aligned adjacent major line
+    for (let i = 0; i < trackedLines.length; i++) {
+      const frag = trackedLines[i];
+      if (frag.boxes.length > 5) continue;
+
+      const fragCenterX = (frag.minX + frag.maxX) * 0.5;
+      const fragY = medianLineY(frag.boxes);
+
+      let bestTargetIdx = -1;
+      let bestErr = Infinity;
+
+      for (const candIdx of [i - 1, i + 1]) {
+        if (candIdx < 0 || candIdx >= trackedLines.length) continue;
+        const cand = trackedLines[candIdx];
+        if (cand.boxes.length < frag.boxes.length) continue;
+
+        const curve = fitBaselineCurve(cand.boxes);
+        const extrapolatedY = curve(fragCenterX);
+        const nearY = localYOfLineNearX(cand.boxes, fragCenterX);
+        // Use the tighter of curved baseline extrapolation and nearest-endpoint Y
+        const err = Math.min(Math.abs(fragY - extrapolatedY), Math.abs(fragY - nearY));
+
+        const spanFrag = Math.max(1, frag.maxX - frag.minX);
+        const overlapX = Math.max(0, Math.min(frag.maxX, cand.maxX) - Math.max(frag.minX, cand.minX));
+        const isTailOrGap = overlapX < spanFrag * 0.45 || frag.boxes.length <= 3;
+
+        const maxAllowedErr = isTailOrGap
+          ? Math.max(effMedianH * 0.75, medianPitch * 0.54)
+          : effMedianH * 0.56;
+
+        if (err <= maxAllowedErr && err < bestErr) {
+          bestErr = err;
+          bestTargetIdx = candIdx;
+        }
+      }
+
+      if (bestTargetIdx >= 0) {
+        const target = trackedLines[bestTargetIdx];
+        target.boxes.push(...frag.boxes);
+        target.minX = Math.min(target.minX, frag.minX);
+        target.maxX = Math.max(target.maxX, frag.maxX);
+        trackedLines.splice(i, 1);
+        mergedAny = true;
         break;
       }
     }
-    if (matchedLine) matchedLine.push(g);
-    else lineGroups.push([g]);
+    if (mergedAny) continue;
+
+    // Step 1b: Reunite disjoint halves of a curved line split across a wide inter-word/parasha gap
+    for (let i = 0; i < trackedLines.length - 1; i++) {
+      const a = trackedLines[i];
+      const b = trackedLines[i + 1];
+      const spanA = Math.max(1, a.maxX - a.minX);
+      const spanB = Math.max(1, b.maxX - b.minX);
+      const overlapX = Math.max(0, Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX));
+      const isDisjointHalf = overlapX < Math.min(spanA, spanB) * 0.24;
+
+      if (!isDisjointHalf) continue;
+
+      const smaller = a.boxes.length <= b.boxes.length ? a : b;
+      const larger = smaller === a ? b : a;
+      const probeX = (smaller.minX + smaller.maxX) * 0.5;
+      const curveLarger = fitBaselineCurve(larger.boxes);
+      const ySmaller = medianLineY(smaller.boxes);
+      const localDy = Math.min(
+        Math.abs(ySmaller - curveLarger(probeX)),
+        Math.abs(localYOfLineNearX(a.boxes, probeX) - localYOfLineNearX(b.boxes, probeX))
+      );
+      const mergeLimit = Math.max(effMedianH * 0.75, medianPitch * 0.54);
+
+      if (localDy <= mergeLimit) {
+        a.boxes.push(...b.boxes);
+        a.minX = Math.min(a.minX, b.minX);
+        a.maxX = Math.max(a.maxX, b.maxX);
+        trackedLines.splice(i + 1, 1);
+        mergedAny = true;
+        break;
+      }
+    }
   }
 
-  lineGroups.sort((la, lb) => {
-    const ya = la.reduce((acc, g) => acc + g.minY, 0) / la.length;
-    const yb = lb.reduce((acc, g) => acc + g.minY, 0) / lb.length;
-    return ya - yb;
-  });
+  // Post-pass 2: Gentle quadratic baseline curve reassignment for curved left/right parchment edges
+  trackedLines.sort((a, b) => medianLineY(a.boxes) - medianLineY(b.boxes));
+  if (trackedLines.length >= 2) {
+    const curves = trackedLines.map((l) => fitBaselineCurve(l.boxes));
+    const pageMinX = Math.min(...trackedLines.map((l) => l.minX));
+    const pageMaxX = Math.max(...trackedLines.map((l) => l.maxX));
+    const pageSpanX = Math.max(1, pageMaxX - pageMinX);
+    const reassignments: Array<{ from: number; to: number; box: GroupedBox }> = [];
+
+    for (let li = 0; li < trackedLines.length; li++) {
+      for (const box of trackedLines[li].boxes) {
+        const bx = (box.minX + box.maxX) * 0.5;
+        const by = (box.minY + box.maxY) * 0.5;
+        const relX = (bx - pageMinX) / pageSpanX;
+        // Focus on outer 28% edges where parchment curl bends baselines
+        if (relX > 0.28 && relX < 0.72) continue;
+
+        const currErr = Math.abs(by - curves[li](bx));
+        if (currErr < effMedianH * 0.5) continue;
+
+        let bestAdj = -1;
+        let bestAdjErr = currErr;
+        for (const adj of [li - 1, li + 1]) {
+          if (adj < 0 || adj >= trackedLines.length) continue;
+          const adjErr = Math.abs(by - curves[adj](bx));
+          if (adjErr < bestAdjErr && adjErr <= effMedianH * 0.44 && currErr - adjErr >= effMedianH * 0.22) {
+            bestAdjErr = adjErr;
+            bestAdj = adj;
+          }
+        }
+        if (bestAdj >= 0) {
+          reassignments.push({ from: li, to: bestAdj, box });
+        }
+      }
+    }
+
+    for (const r of reassignments) {
+      const src = trackedLines[r.from].boxes;
+      const idx = src.indexOf(r.box);
+      if (idx >= 0) {
+        src.splice(idx, 1);
+        trackedLines[r.to].boxes.push(r.box);
+      }
+    }
+  }
+
+  const lineGroups: GroupedBox[][] = trackedLines
+    .filter((l) => l.boxes.length > 0)
+    .sort((a, b) => medianLineY(a.boxes) - medianLineY(b.boxes))
+    .map((l) => l.boxes);
+
+  // Top Margin Guard (גיליון עליון): measure distance from top edge of dewarped image to line 1's top bbox
+  if (lineGroups.length > 0 && lineGroups[0].length > 0) {
+    const line1Tops = lineGroups[0].map((b) => b.minY).sort((a, b) => a - b);
+    const topMarginPx = Math.max(0, line1Tops[0] ?? 0);
+    opticalMetrics.topMarginPx = Math.round(topMarginPx);
+    opticalMetrics.topMarginWarning = topMarginPx < effMedianH * 0.55;
+  }
+
+  // Per-Line Ink Density / Fading Detector (Deterministic, works Offline & Live)
+  // Computes median grayscale luminance of ink pixels per line relative to local parchment background
+  if (lineGroups.length >= 3) {
+    const lineContrasts: Array<{ lineNum: number; contrast: number; boxCount: number }> = [];
+    for (let li = 0; li < lineGroups.length; li++) {
+      const boxes = lineGroups[li];
+      const inkLumas: number[] = [];
+      const bgLumas: number[] = [];
+      const stride = boxes.length > 20 ? 2 : 1;
+
+      for (let bi = 0; bi < boxes.length; bi += stride) {
+        const g = boxes[bi];
+        const allowed = new Set<number>(g.componentIds);
+        const pad = 4;
+        const x0 = Math.max(0, g.minX - pad);
+        const x1 = Math.min(w - 1, g.maxX + pad);
+        const y0 = Math.max(0, g.minY - pad);
+        const y1 = Math.min(h - 1, g.maxY + pad);
+
+        for (let py = y0; py <= y1; py += 2) {
+          const rowOff = py * w;
+          for (let px = x0; px <= x1; px += 2) {
+            const idx = rowOff + px;
+            if (binary[idx]) {
+              if (allowed.has(componentMap[idx])) {
+                inkLumas.push(gray[idx]);
+              }
+            } else {
+              bgLumas.push(gray[idx]);
+            }
+          }
+        }
+      }
+
+      if (inkLumas.length >= 16 && bgLumas.length >= 16) {
+        inkLumas.sort((a, b) => a - b);
+        bgLumas.sort((a, b) => a - b);
+        const medInk = inkLumas[Math.floor(inkLumas.length * 0.5)];
+        const medBg = bgLumas[Math.floor(bgLumas.length * 0.5)];
+        lineContrasts.push({
+          lineNum: li + 1,
+          contrast: Math.max(0, medBg - medInk),
+          boxCount: boxes.length,
+        });
+      }
+    }
+
+    const majorContrasts = lineContrasts
+      .filter((c) => c.boxCount >= 3)
+      .map((c) => c.contrast)
+      .sort((a, b) => a - b);
+    const medianDocContrast =
+      majorContrasts.length > 0 ? majorContrasts[Math.floor(majorContrasts.length * 0.5)] : 0;
+
+    opticalMetrics.medianDocInkContrast = Math.round(medianDocContrast * 10) / 10;
+
+    if (medianDocContrast >= 24) {
+      const fadeThreshold = medianDocContrast * 0.82;
+      const fadedLines = lineContrasts
+        .filter((c) => c.boxCount >= 3 && c.contrast <= fadeThreshold)
+        .map((c) => c.lineNum);
+
+      if (fadedLines.length > 0 && fadedLines.length <= Math.ceil(lineGroups.length * 0.45)) {
+        opticalMetrics.fadedLineNumbers = fadedLines;
+        const ranges: string[] = [];
+        let runStart = fadedLines[0];
+        let runEnd = fadedLines[0];
+        for (let k = 1; k < fadedLines.length; k++) {
+          if (fadedLines[k] === runEnd + 1) {
+            runEnd = fadedLines[k];
+          } else {
+            ranges.push(runStart === runEnd ? `${runStart}` : `${runStart}–${runEnd}`);
+            runStart = fadedLines[k];
+            runEnd = fadedLines[k];
+          }
+        }
+        ranges.push(runStart === runEnd ? `${runStart}` : `${runStart}–${runEnd}`);
+        opticalMetrics.fadedLinesNoteKa = `სტრიქონები ${ranges.join(', ')}: მელანი ოდნავ ღიაა ქვედა სტრიქონებთან შედარებით — გადაამოწმეთ კარგ შუქზე (განსაკუთრებით ხიდები და שמות הקודש).`;
+      }
+    }
+  }
 
   const scriptProfile = SCRIPT_PROFILES[scriptStyle];
   const dibukRatioLimit = Math.min(settings.dibukWidthRatio, scriptProfile.dibukWidthTolerance);
@@ -2266,34 +3132,64 @@ export async function runStage1And2Async(
       }
 
       // Deterministic Body Dibuk vs Tagin-Only Contact Classification
+      // Only emit crimson body_dibuk when a true horizontal ink bridge (>= 2px thick in the main body band)
+      // physically fuses two letters across the valley; top-25% ascender/crown overlap only emits tagin_contact.
       let suspectedDibuk: SegmentedLetter['suspectedDibuk'] = 'none';
       let dibukConfidence = 0;
+      let dibukBridgePx: number | undefined;
+      let dibukValleyDensity: number | undefined;
       const minDibukPxW = Math.max(medianW * dibukRatioLimit, (medianH || 40) * 1.28);
       if (widthRatio >= dibukRatioLimit && bbox.w >= minDibukPxW) {
-        const midX = Math.floor(bbox.x + bbox.w * 0.5);
-        let upperBridgeInk = 0;
-        let bodyBridgeInk = 0;
-        const upperLimitY = Math.floor(bbox.y + bbox.h * 0.28);
-        const bridgeThreshold = Math.max(8, Math.round((medianH || 50) * 0.22));
-        for (let y = bbox.y; y < bbox.y + bbox.h; y++) {
-          const rOff = y * w;
-          for (let dx = -2; dx <= 2; dx++) {
-            const px = Math.min(w - 1, Math.max(0, midX + dx));
-            const idx = rOff + px;
+        const bodyTopY = Math.floor(bbox.y + bbox.h * 0.25);
+        const bodyBotY = Math.ceil(bbox.y + bbox.h * 0.9);
+        const bodyBandH = Math.max(1, bodyBotY - bodyTopY + 1);
+        const valleyStart = Math.max(1, Math.floor(bbox.w * 0.25));
+        const valleyEnd = Math.min(bbox.w - 2, Math.ceil(bbox.w * 0.75));
+
+        let minValleyBodyColInk = Infinity;
+        let minValleyMaxRun = Infinity;
+        let upperBridgeInkAtValley = 0;
+
+        for (let dx = valleyStart; dx <= valleyEnd; dx++) {
+          const px = bbox.x + dx;
+          let colBodyInk = 0;
+          let colUpperInk = 0;
+          let currRun = 0;
+          let colMaxRun = 0;
+          for (let py = bbox.y; py < bbox.y + bbox.h; py++) {
+            const idx = py * w + px;
             if (binary[idx] && allowedIds.has(componentMap[idx])) {
-              if (y <= upperLimitY) upperBridgeInk++;
-              else bodyBridgeInk++;
+              if (py < bodyTopY) {
+                colUpperInk++;
+                currRun = 0;
+              } else if (py <= bodyBotY) {
+                colBodyInk++;
+                currRun++;
+                if (currRun > colMaxRun) colMaxRun = currRun;
+              } else {
+                currRun = 0;
+              }
+            } else {
+              currRun = 0;
             }
           }
+          if (colBodyInk < minValleyBodyColInk) {
+            minValleyBodyColInk = colBodyInk;
+            minValleyMaxRun = colMaxRun;
+            upperBridgeInkAtValley = colUpperInk;
+          }
         }
-        if (bodyBridgeInk >= bridgeThreshold) {
+
+        if (minValleyBodyColInk >= 2 && minValleyMaxRun >= 2) {
           suspectedDibuk = 'body_dibuk';
-          dibukConfidence = widthRatio >= dibukRatioLimit + 0.2 ? 0.9 : 0.8;
-        } else if (bodyBridgeInk >= 3 && widthRatio >= dibukRatioLimit + 0.25) {
-          suspectedDibuk = 'body_dibuk';
-          dibukConfidence = 0.74;
-        } else if (upperBridgeInk >= 2) {
+          dibukBridgePx = minValleyMaxRun;
+          dibukValleyDensity = Math.round((minValleyBodyColInk / bodyBandH) * 1000) / 1000;
+          dibukConfidence =
+            minValleyMaxRun >= 4 || widthRatio >= dibukRatioLimit + 0.22 ? 0.9 : 0.8;
+        } else if (minValleyBodyColInk <= 1 && upperBridgeInkAtValley >= 2) {
           suspectedDibuk = 'tagin_contact';
+          dibukBridgePx = minValleyMaxRun;
+          dibukValleyDensity = Math.round((minValleyBodyColInk / bodyBandH) * 1000) / 1000;
           dibukConfidence = 0.74;
         }
       }
@@ -2371,6 +3267,8 @@ export async function runStage1And2Async(
         internalTouchKind,
         holeConfidence,
         dibukConfidence,
+        dibukBridgePx,
+        dibukValleyDensity,
         expectedChar,
         predictedChar: '?',
         localConfidence: 0,
@@ -2407,6 +3305,110 @@ export async function runStage1And2Async(
     }
   }
   tracer?.endPhase(`${letters.length} letters`);
+
+  // 7. Accurate Descender-to-Ascender / Tagin Inter-Line Vertical Proximity Detector
+  // Scans downward-extending letters on line N (bottom > baseN + 0.18 * effMedianH) and tall ascenders on line N+1
+  // against ALL pixels of line N+1 in the overlapping X-band, measuring exact pixel-to-pixel vertical gap.
+  if (lineGroups.length >= 2 && letters.length > 0) {
+    const lettersByLine = new Map<number, SegmentedLetter[]>();
+    for (const l of letters) {
+      const bucket = lettersByLine.get(l.lineIndex);
+      if (bucket) bucket.push(l);
+      else lettersByLine.set(l.lineIndex, [l]);
+    }
+
+    const lineBaseline = new Map<number, number>();
+    const lineTopline = new Map<number, number>();
+    for (const [li, bucket] of lettersByLine.entries()) {
+      const tops = bucket.map((l) => l.bbox.y).sort((a, b) => a - b);
+      const bots = bucket.map((l) => l.bbox.y + l.bbox.h).sort((a, b) => a - b);
+      lineTopline.set(li, tops[Math.floor(tops.length / 2)] ?? 0);
+      lineBaseline.set(li, bots[Math.floor(bots.length / 2)] ?? 0);
+    }
+
+    const proximityGapLimit = Math.max(4, Math.round(effMedianH * 0.11));
+    const coarseBBoxLimit = proximityGapLimit + 8;
+    const descenderMinDrop = Math.max(3, Math.round(effMedianH * 0.18));
+    const ascenderMinRise = Math.max(3, Math.round(effMedianH * 0.16));
+
+    for (let li = 0; li < lineGroups.length - 1; li++) {
+      const upperLine = lettersByLine.get(li);
+      const lowerLine = lettersByLine.get(li + 1);
+      if (!upperLine || !lowerLine) continue;
+
+      const baseN = lineBaseline.get(li) ?? 0;
+      const topNext = lineTopline.get(li + 1) ?? 0;
+
+      // Pre-collect all component IDs belonging to line N+1 for exact pixel-to-pixel scanning
+      const lowerLineIds = new Set<number>();
+      let lowerLineMinY = h;
+      let lowerLineMaxY = 0;
+      for (const ll of lowerLine) {
+        for (const cid of ll.componentIds ?? []) lowerLineIds.add(cid);
+        if (ll.bbox.y < lowerLineMinY) lowerLineMinY = ll.bbox.y;
+        if (ll.bbox.y + ll.bbox.h > lowerLineMaxY) lowerLineMaxY = ll.bbox.y + ll.bbox.h;
+      }
+
+      for (const upper of upperLine) {
+        const upperBottom = upper.bbox.y + upper.bbox.h;
+        const isDescender = upperBottom > baseN + descenderMinDrop;
+
+        // Check if any overlapping lower-line letter is an ascender/tall crown
+        const hasNearbyAscender = lowerLine.some((lower) => {
+          if (lower.bbox.y >= topNext - ascenderMinRise) return false;
+          const ovX =
+            Math.min(upper.bbox.x + upper.bbox.w, lower.bbox.x + lower.bbox.w) -
+            Math.max(upper.bbox.x, lower.bbox.x);
+          return ovX >= -1;
+        });
+
+        if (!isDescender && !hasNearbyAscender) continue;
+        if (lowerLineMinY - upperBottom > coarseBBoxLimit) continue;
+
+        const upperIds = new Set<number>(upper.componentIds ?? []);
+        const scanMinX = Math.max(0, upper.bbox.x - 1);
+        const scanMaxX = Math.min(w - 1, upper.bbox.x + upper.bbox.w);
+        const searchTopY = Math.max(0, upper.bbox.y);
+        const searchBotY = Math.min(h - 1, Math.min(lowerLineMaxY, upperBottom + coarseBBoxLimit + Math.round(effMedianH * 0.5)));
+
+        let closestGapPx = Infinity;
+        let touchingCols = 0;
+
+        for (let px = scanMinX; px <= scanMaxX; px++) {
+          let maxUpperY = -1;
+          let minLowerY = h + 1;
+          for (let py = searchTopY; py <= searchBotY; py++) {
+            const idx = py * w + px;
+            if (!binary[idx]) continue;
+            const cid = componentMap[idx];
+            if (upperIds.has(cid) && py > maxUpperY) maxUpperY = py;
+            if (lowerLineIds.has(cid) && py < minLowerY) minLowerY = py;
+          }
+          if (maxUpperY >= 0 && minLowerY <= h) {
+            const gap = minLowerY - maxUpperY - 1;
+            if (gap < closestGapPx) closestGapPx = gap;
+            if (gap <= 0) touchingCols++;
+          }
+        }
+
+        if (closestGapPx <= 0 && touchingCols > 0) {
+          // Physical ink contact between line N descender and line N+1 ascender/tagin
+          if (upper.suspectedDibuk === 'none') {
+            upper.suspectedDibuk = touchingCols >= 4 ? 'body_dibuk' : 'tagin_contact';
+            upper.dibukConfidence = Math.max(upper.dibukConfidence ?? 0, touchingCols >= 4 ? 0.84 : 0.78);
+          }
+        } else if (closestGapPx >= 1 && closestGapPx <= proximityGapLimit) {
+          // Soft amber magnifier advisory — ranked later in StudioPage (top 6 tightest)
+          upper.interlineAdvisory = true;
+          upper.interlineGapPx = closestGapPx;
+          upper.interlineTargetLine = li + 1;
+          upper.advisoryNoteKa = `L${li + 1} → L${li + 2} (${closestGapPx}px): ${
+            isDescender ? 'ქვედა ღერძსა (ך/ן/ק/ף/ץ) და ქვედა ხაზის ასო/ტაგინს შორის მცირე მანძილი' : 'ხაზთაშორისი მცირე ვერტიკალური მანძილი'
+          } — გადამოწმება გამადიდებლით (בדיקה מקרוב).`;
+        }
+      }
+    }
+  }
 
   return {
     dewarpedCanvas,

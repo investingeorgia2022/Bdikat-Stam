@@ -9,6 +9,7 @@ import type {
   EngineSettings,
   HalachicDiffToken,
   HalachicVerdict,
+  HolisticAuditResult,
   Inspection,
   Language,
   LetterAnomaly,
@@ -34,7 +35,9 @@ import {
   getCanonicalLetterStream,
 } from './halacha/canonicalTexts';
 import {
+  applyHolisticTranscriptionsToLetters,
   buildHalachicAudit,
+  computeDiagnosticCounts,
   computeOverallVerdict,
   realignAfterArbitration,
 } from './halacha/halachaEngine';
@@ -64,6 +67,8 @@ import {
 import {
   fetchArbitratorHealth,
   runBlindArbitratorBatch,
+  runHolisticAudit,
+  testArbitratorConnection,
 } from './engine/arbitratorClient';
 import { Repository, computeNextCheckDue } from './services/repository';
 import { canRunHybridScan } from './services/monetization';
@@ -148,6 +153,7 @@ export default function App() {
   const [opticalMetrics, setOpticalMetrics] = useState<OpticalMetrics | null>(null);
   const [letters, setLetters] = useState<SegmentedLetter[]>([]);
   const [anomalies, setAnomalies] = useState<LetterAnomaly[]>([]);
+  const [holisticAudit, setHolisticAudit] = useState<HolisticAuditResult | null>(null);
   const [diffTokens, setDiffTokens] = useState<HalachicDiffToken[]>([]);
   const [overallVerdict, setOverallVerdict] = useState<HalachicVerdict>('needs_repair');
   const [kesidranIrreparable, setKesidranIrreparable] = useState(false);
@@ -341,7 +347,10 @@ export default function App() {
         targetDocType,
         targetScript,
         s3.screened,
-        targetSettings.tefillinParshaPreset
+        targetSettings.tefillinParshaPreset,
+        s12.opticalMetrics.medianLetterHeightPx,
+        s12.opticalMetrics,
+        s3.screened.some((l) => l.recognitionSource === 'onnx')
       );
       tracer.endPhase(`${audit.anomalies.length} flags`);
 
@@ -383,6 +392,11 @@ export default function App() {
       setSavedToVault(false);
 
       const snapshotDataUrl = s12.dewarpedCanvas.toDataURL('image/jpeg', 0.82);
+      const localCounts = computeDiagnosticCounts(
+        hydratedAnomalies,
+        audit.diffTokens,
+        audit.enrichedLetters
+      );
       const insp: Inspection = {
         id: inspectionId,
         item_id: activeVaultItemId,
@@ -395,16 +409,12 @@ export default function App() {
         median_letter_height_px: s12.opticalMetrics.medianLetterHeightPx,
         total_letters: audit.enrichedLetters.length,
         escalated_letters_count: hydratedAnomalies.filter(
-          (a) => a.anomaly_type !== 'chaser_missing'
+          (a) => a.anomaly_type !== 'chaser_missing' && !a.is_advisory
         ).length,
         arbitrator_model: targetSettings.arbitratorModel,
-        dibuk_count: hydratedAnomalies.filter(
-          (a) => a.anomaly_type === 'body_dibuk' || a.anomaly_type === 'tagin_contact'
-        ).length,
-        crack_count: hydratedAnomalies.filter((a) => a.anomaly_type === 'hefsek_crack').length,
-        missing_extra_count: audit.diffTokens.filter(
-          (d) => d.status === 'chaser' || d.status === 'yeter' || d.status === 'substitution'
-        ).length,
+        dibuk_count: localCounts.dibukCount,
+        crack_count: localCounts.crackCount,
+        missing_extra_count: localCounts.missingExtraCount,
         kesidran_irreparable: audit.kesidranIrreparable,
         sacred_name_alerts: audit.sacredNameAlerts,
         notes: '',
@@ -421,6 +431,7 @@ export default function App() {
         letters: audit.enrichedLetters,
         anomalies: hydratedAnomalies,
         opticalMetrics: s12.opticalMetrics,
+        dewarpedCanvas: s12.dewarpedCanvas,
       };
     },
     [activeVaultItemId, profile.id]
@@ -536,6 +547,7 @@ export default function App() {
         demoTruthRef.current = demo.glyphs;
         setCorners(DEFAULT_CORNERS);
         setArbitratorErrors([]);
+        setHolisticAudit(null);
         setLoadedImageMeta({
           fileName: `sample-${nextDoc}-${nextScript}.png`,
           originalWidth: demo.canvas.width,
@@ -600,6 +612,7 @@ export default function App() {
         setDewarpedCanvas(decoded.canvas);
         setAnomalies([]);
         setLetters([]);
+        setHolisticAudit(null);
         setCorners(DEFAULT_CORNERS);
         setArbitratorErrors([]);
         setLoadedImageMeta({
@@ -751,6 +764,7 @@ export default function App() {
       setDewarpedCanvas(normalized.canvas);
       setAnomalies([]);
       setLetters([]);
+      setHolisticAudit(null);
       setCorners(DEFAULT_CORNERS);
       setArbitratorErrors([]);
       setLoadedImageMeta({
@@ -1020,10 +1034,179 @@ export default function App() {
       if (isCancelled()) return;
       setProfile(updatedProfile);
 
-      // Stage 4: Targeted Blind Gemini 4 Vision Arbitration (max 4 parallel)
-      const toArbitrate = localResult.anomalies;
+      // Holistic Multi-Strip STAM Audit Pass (full-page layout + 3-4 overlapping horizontal strips)
+      pushScanProgress(
+        {
+          active: true,
+          stage: 4,
+          percent: 42,
+          label: `Holistic STAM Audit · ${effectiveSettings.arbitratorModel} (${effectiveSettings.arbitratorMode})...`,
+          arbitratorDone: 0,
+          arbitratorTotal: 0,
+        },
+        true
+      );
+
+      let workingLetters = localResult.letters;
+      let workingAnomalies = localResult.anomalies;
+      let holisticResult: HolisticAuditResult | null = null;
+      const collectedErrors: string[] = [];
+
+      const holisticRes = await runHolisticAudit({
+        canvas: localResult.dewarpedCanvas,
+        letters: workingLetters,
+        docType,
+        scriptStyle,
+        expectedLineCount: docType === 'mezuzah' ? 22 : undefined,
+        model: effectiveSettings.arbitratorModel,
+        mode: effectiveSettings.arbitratorMode,
+        opticalMetrics: localResult.opticalMetrics,
+      });
+
+      if (isCancelled()) return;
+
+      if (holisticRes.error) {
+        collectedErrors.push(holisticRes.error);
+      }
+
+      if (holisticRes.result) {
+        holisticResult = holisticRes.result;
+        setHolisticAudit(holisticResult);
+
+        // Apply verified Holistic line transcriptions onto segmented letters when available
+        if (holisticResult.literal_line_transcriptions.length > 0) {
+          workingLetters = applyHolisticTranscriptionsToLetters(workingLetters, holisticResult);
+          const rebuilt = buildHalachicAudit(
+            localResult.inspection.id,
+            docType,
+            scriptStyle,
+            workingLetters,
+            effectiveSettings.tefillinParshaPreset,
+            localResult.opticalMetrics.medianLetterHeightPx,
+            localResult.opticalMetrics,
+            holisticResult.source === 'gemini_live' || onnxState.loaded
+          );
+          workingLetters = rebuilt.enrichedLetters;
+          workingAnomalies = rebuilt.anomalies;
+          if (cropContextRef.current && workingAnomalies.length > 0) {
+            workingAnomalies = await hydrateAnomaliesCropsAsync(
+              workingAnomalies,
+              workingLetters,
+              cropContextRef.current,
+              { isCancelled }
+            );
+            if (isCancelled()) return;
+          }
+          setLetters(workingLetters);
+          setDiffTokens(rebuilt.diffTokens);
+        }
+
+        // Convert high-severity Holistic visual_risk_spots into Stage 4 Blind Child Test suspects
+        const existingIdx = new Set(workingAnomalies.map((a) => a.letter_index));
+        const severeSpots = holisticResult.visual_risk_spots.filter(
+          (spot) =>
+            spot.severity !== 'verify_macro' &&
+            (spot.risk_type === 'possible_dibuk' ||
+              spot.risk_type === 'possible_crack' ||
+              spot.risk_type === 'shape_check')
+        );
+        const canvasW = Math.max(1, localResult.dewarpedCanvas.width);
+        let holisticSuspectsAdded = 0;
+
+        for (const spot of severeSpots) {
+          if (holisticSuspectsAdded >= 8) break;
+          const targetLineIdx = Math.max(0, spot.line_number - 1);
+          const targetX = (spot.approx_x_pct / 100) * canvasW;
+          const lineCandidates = workingLetters.filter((l) => l.lineIndex === targetLineIdx);
+          const pool = lineCandidates.length > 0 ? lineCandidates : workingLetters;
+          if (pool.length === 0) continue;
+
+          let nearest = pool[0];
+          let bestDist = Infinity;
+          for (const candidate of pool) {
+            const cx = candidate.bbox.x + candidate.bbox.w / 2;
+            const d = Math.abs(cx - targetX);
+            if (d < bestDist) {
+              bestDist = d;
+              nearest = candidate;
+            }
+          }
+
+          if (existingIdx.has(nearest.index)) continue;
+          existingIdx.add(nearest.index);
+          holisticSuspectsAdded++;
+
+          const isSmallSpotCrop = Math.max(nearest.bbox.w, nearest.bbox.h) < 64;
+          const mappedType: LetterAnomaly['anomaly_type'] =
+            spot.risk_type === 'possible_dibuk'
+              ? 'body_dibuk'
+              : spot.risk_type === 'possible_crack'
+                ? 'hefsek_crack'
+                : 'confusable_form';
+          const mappedSev: HalachicVerdict =
+            spot.severity === 'pasul'
+              ? isSmallSpotCrop || nearest.localConfidence < 0.5
+                ? 'rabbi_review'
+                : 'pasul'
+              : spot.severity === 'rabbi_review'
+                ? 'rabbi_review'
+                : 'needs_repair';
+
+          workingAnomalies = [
+            ...workingAnomalies,
+            {
+              id: `anom-${localResult.inspection.id}-holistic-${nearest.index}`,
+              inspection_id: localResult.inspection.id,
+              letter_index: nearest.index,
+              line_index: nearest.lineIndex,
+              expected_char: nearest.expectedChar || nearest.predictedChar,
+              detected_char: nearest.predictedChar,
+              second_char: nearest.secondChar,
+              second_prob: nearest.secondProb,
+              bbox_json: nearest.bbox,
+              anomaly_type: mappedType,
+              severity: nearest.isSacredName ? 'rabbi_review' : mappedSev,
+              local_confidence: nearest.localConfidence,
+              arbitrator_verdict_json: null,
+              child_test_status: 'pending',
+              is_sacred_name: nearest.isSacredName,
+              sacred_name_word: nearest.sacredNameWord,
+              kesidran_irreparable: false,
+              advisory_note_ka: spot.note_ka,
+              resolved: false,
+              composite_384_b64: nearest.composite384B64,
+              binary_64_b64: nearest.binary64B64,
+              color_crop_b64: nearest.colorCropB64,
+              skeleton_crop_b64: nearest.skeletonCropB64,
+            },
+          ];
+        }
+      }
+
+      // Stage 4: Targeted Blind Single-Letter "Child Test" (384x192, zero surrounding context)
+      const isLiveArbitratorActive =
+        effectiveSettings.arbitratorMode === 'live' && arbitratorConfigured;
+      const primarySuspects = workingAnomalies.filter(
+        (a) => a.anomaly_type !== 'chaser_missing' && !a.is_advisory
+      );
+      // In Live Gemini 4 mode, also verify up to 10 uncertain/low-res dibuk/internal_touch/hefsek_crack advisories
+      // so Stage 4 Gemini 4 can authoritatively confirm or clear them.
+      const lowResVerifySuspects = isLiveArbitratorActive
+        ? workingAnomalies
+            .filter(
+              (a) =>
+                a.is_advisory &&
+                (a.anomaly_type === 'body_dibuk' ||
+                  a.anomaly_type === 'internal_touch' ||
+                  a.anomaly_type === 'hefsek_crack')
+            )
+            .slice(0, 10)
+        : [];
+      const toArbitrate = isLiveArbitratorActive
+        ? [...primarySuspects, ...lowResVerifySuspects]
+        : [];
       const letterByIndex = new Map<number, SegmentedLetter>();
-      localResult.letters.forEach((l) => letterByIndex.set(l.index, l));
+      workingLetters.forEach((l) => letterByIndex.set(l.index, l));
       const lazyHydratedById = new Map<string, LetterAnomaly>();
 
       const ensureAnomalyCrop = (anomaly: LetterAnomaly): LetterAnomaly => {
@@ -1050,8 +1233,8 @@ export default function App() {
         {
           active: true,
           stage: 4,
-          percent: toArbitrate.length === 0 ? 96 : 42,
-          label: `Stage 4 · ${effectiveSettings.arbitratorModel} (${effectiveSettings.arbitratorMode})`,
+          percent: toArbitrate.length === 0 ? 96 : 56,
+          label: `Stage 4 · Blind Child Test (${effectiveSettings.arbitratorModel})`,
           arbitratorDone: 0,
           arbitratorTotal: toArbitrate.length,
         },
@@ -1065,12 +1248,12 @@ export default function App() {
         effectiveSettings.arbitratorMode,
         (done, total) => {
           if (isCancelled()) return;
-          const stage4Pct = total > 0 ? Math.round(42 + (done / total) * 56) : 98;
+          const stage4Pct = total > 0 ? Math.round(56 + (done / total) * 42) : 98;
           pushScanProgress({
             active: true,
             stage: 4,
             percent: stage4Pct,
-            label: `Stage 4 · ${effectiveSettings.arbitratorModel}`,
+            label: `Stage 4 · Blind Child Test (${effectiveSettings.arbitratorModel})`,
             arbitratorDone: done,
             arbitratorTotal: total,
           });
@@ -1081,12 +1264,15 @@ export default function App() {
 
       if (isCancelled()) return;
 
-      if (errors.length > 0) {
-        setArbitratorErrors(errors);
+      for (const e of errors) {
+        if (!collectedErrors.includes(e)) collectedErrors.push(e);
+      }
+      if (collectedErrors.length > 0) {
+        setArbitratorErrors(collectedErrors);
       }
 
       // Merge lazily hydrated crops & Arbitrator verdicts into anomalies AND update detected_char with Gemini 4's blind read
-      const initialMergedAnomalies = localResult.anomalies.map((raw) => {
+      const initialMergedAnomalies = workingAnomalies.map((raw) => {
         const a = lazyHydratedById.get(raw.id) ?? raw;
         const verdict = results.get(a.id);
         if (!verdict) return a;
@@ -1105,6 +1291,15 @@ export default function App() {
           blindChar && (/[\u05D0-\u05EA]/.test(blindChar) || blindChar === 'DAMAGED' || blindChar === '?')
             ? blindChar
             : a.detected_char;
+        const isLiveVerdict = verdict.source === 'gemini_live';
+        const isSmallCrop = Math.max(a.bbox_json.w, a.bbox_json.h) < 64;
+        const lowConfVerdict = verdict.confidence < 0.5;
+        const safeMappedSeverity: HalachicVerdict =
+          a.is_sacred_name
+            ? 'rabbi_review'
+            : mappedSeverity === 'pasul' && (lowConfVerdict || (!isLiveVerdict && (isSmallCrop || a.local_confidence < 0.5)))
+              ? 'rabbi_review'
+              : mappedSeverity;
         const confirmedCleanByArbitrator =
           !a.is_sacred_name &&
           verdict.halachic_assessment === 'kosher' &&
@@ -1112,12 +1307,20 @@ export default function App() {
           !verdict.internal_self_touch &&
           verdict.resemblance_risk !== 'high' &&
           (!a.expected_char || validBlindChar === a.expected_char);
+        const promotedFromAdvisory =
+          isLiveVerdict &&
+          !lowConfVerdict &&
+          Boolean(a.is_advisory) &&
+          (safeMappedSeverity === 'pasul' ||
+            safeMappedSeverity === 'rabbi_review' ||
+            safeMappedSeverity === 'needs_repair');
         return {
           ...a,
-          detected_char: validBlindChar,
+          detected_char: isLiveVerdict ? validBlindChar : a.detected_char,
           second_char: verdict.second_resemblance ?? a.second_char,
           arbitrator_verdict_json: verdict,
-          severity: a.is_sacred_name ? 'rabbi_review' : mappedSeverity,
+          severity: !isLiveVerdict && a.is_advisory ? a.severity : safeMappedSeverity,
+          is_advisory: promotedFromAdvisory ? false : a.is_advisory,
           resolved: confirmedCleanByArbitrator ? true : a.resolved,
         };
       });
@@ -1125,12 +1328,12 @@ export default function App() {
       // Sync blind-read letters back into SegmentedLetter[] and automatically re-run Needleman-Wunsch (חסרות ויתרות)
       const arbitratedByIdx = new Map<number, LetterAnomaly>();
       initialMergedAnomalies.forEach((a) => {
-        if (a.anomaly_type !== 'chaser_missing') {
+        if (a.anomaly_type !== 'chaser_missing' && !a.is_advisory) {
           arbitratedByIdx.set(a.letter_index, a);
         }
       });
 
-      const syncedLetters = localResult.letters.map((l) => {
+      const syncedLetters = workingLetters.map((l) => {
         const matched = arbitratedByIdx.get(l.index);
         if (!matched || !matched.arbitrator_verdict_json) return l;
         const blindChar = matched.arbitrator_verdict_json.identified_letter;
@@ -1153,18 +1356,38 @@ export default function App() {
       const mergedAnomalies = realigned.updatedAnomalies;
       setDiffTokens(realigned.diffTokens);
 
-      const recomputed = computeOverallVerdict(mergedAnomalies);
+      const hasAuthoritativeVerification =
+        onnxState.loaded ||
+        holisticResult?.source === 'gemini_live' ||
+        mergedAnomalies.some((a) => a.arbitrator_verdict_json?.source === 'gemini_live');
+      const recomputed = computeOverallVerdict(mergedAnomalies, {
+        hasAuthoritativeVerification,
+        medianLetterHeightPx: localResult.opticalMetrics.medianLetterHeightPx,
+      });
       setAnomalies(mergedAnomalies);
       setOverallVerdict(recomputed.verdict);
       setKesidranIrreparable(recomputed.kesidranIrreparable);
       setSacredNameAlerts(recomputed.sacredNameAlerts);
 
+      const liveArbitratedCount = mergedAnomalies.filter(
+        (a) => a.arbitrator_verdict_json?.source === 'gemini_live'
+      ).length;
+      const finalCounts = computeDiagnosticCounts(
+        mergedAnomalies,
+        realigned.diffTokens,
+        syncedLetters
+      );
       const finalizedInspection: Inspection = {
         ...localResult.inspection,
         verdict: recomputed.verdict,
-        missing_extra_count: realigned.missingExtraCount,
+        total_letters: syncedLetters.length,
+        escalated_letters_count: liveArbitratedCount,
+        dibuk_count: finalCounts.dibukCount,
+        crack_count: finalCounts.crackCount,
+        missing_extra_count: finalCounts.missingExtraCount,
         kesidran_irreparable: recomputed.kesidranIrreparable,
         sacred_name_alerts: recomputed.sacredNameAlerts,
+        holistic_audit_json: holisticResult,
       };
       setCurrentInspection(finalizedInspection);
       await Repository.saveInspection(finalizedInspection, mergedAnomalies, physicalCheck || undefined);
@@ -1235,7 +1458,14 @@ export default function App() {
       nextMissingExtraCount = realigned.missingExtraCount;
     }
 
-    const summary = computeOverallVerdict(finalAnomalies);
+    const hasAuthoritative =
+      onnxState.loaded ||
+      holisticAudit?.source === 'gemini_live' ||
+      finalAnomalies.some((a) => a.arbitrator_verdict_json?.source === 'gemini_live');
+    const summary = computeOverallVerdict(finalAnomalies, {
+      hasAuthoritativeVerification: hasAuthoritative,
+      medianLetterHeightPx: opticalMetrics?.medianLetterHeightPx,
+    });
     setAnomalies(finalAnomalies);
     setOverallVerdict(summary.verdict);
     setKesidranIrreparable(summary.kesidranIrreparable);
@@ -1251,10 +1481,13 @@ export default function App() {
       void Repository.updateAnomaly(persistedAnomaly);
     }
     if (currentInspection) {
+      const updatedCounts = computeDiagnosticCounts(finalAnomalies, diffTokens, letters);
       const nextInsp: Inspection = {
         ...currentInspection,
         verdict: summary.verdict,
-        missing_extra_count: nextMissingExtraCount,
+        dibuk_count: updatedCounts.dibukCount,
+        crack_count: updatedCounts.crackCount,
+        missing_extra_count: Math.max(nextMissingExtraCount, updatedCounts.missingExtraCount),
         kesidran_irreparable: summary.kesidranIrreparable,
         sacred_name_alerts: summary.sacredNameAlerts,
       };
@@ -1462,7 +1695,16 @@ export default function App() {
         // Restore persisted inspection metadata, physical check, and saved anomalies/verdicts
         setPhysicalCheck(saved.physicalCheck);
         if (saved.anomalies.length > 0) {
-          const restoredSummary = computeOverallVerdict(saved.anomalies);
+          const restoredAuthoritative =
+            onnxState.loaded ||
+            saved.inspection.holistic_audit_json?.source === 'gemini_live' ||
+            saved.anomalies.some((a) => a.arbitrator_verdict_json?.source === 'gemini_live');
+          const restoredSummary = computeOverallVerdict(saved.anomalies, {
+            hasAuthoritativeVerification: restoredAuthoritative,
+            medianLetterHeightPx:
+              saved.inspection.median_letter_height_px ||
+              localResult.opticalMetrics.medianLetterHeightPx,
+          });
           setAnomalies(saved.anomalies);
           setOverallVerdict(restoredSummary.verdict);
           setKesidranIrreparable(restoredSummary.kesidranIrreparable);
@@ -1783,6 +2025,9 @@ export default function App() {
           opticalMetrics={opticalMetrics}
           letters={letters}
           anomalies={anomalies}
+          holisticAudit={holisticAudit}
+          arbitratorConfigured={arbitratorConfigured}
+          onnxLoaded={onnxState.loaded}
           diffTokens={diffTokens}
           overallVerdict={overallVerdict}
           kesidranIrreparable={kesidranIrreparable}
@@ -1812,6 +2057,7 @@ export default function App() {
           onOpenChildTestForLetter={handleOpenChildTestForLetter}
           onOpenPhysicalCheck={() => setShowPhysicalModal(true)}
           onOpenCertificate={() => setShowCertificateModal(true)}
+          onOpenSettings={() => setActiveTab('settings')}
           onSaveInspectionToVault={handleSaveInspectionToVault}
           savedToVault={savedToVault}
         />
@@ -1859,6 +2105,11 @@ export default function App() {
           onLoadOnnxFile={handleLoadOnnxFile}
           onUnloadOnnx={handleUnloadOnnx}
           arbitratorConfigured={arbitratorConfigured}
+          onTestArbitratorConnection={async (model) => {
+            const res = await testArbitratorConnection(model);
+            setArbitratorConfigured(res.configured);
+            return res;
+          }}
         />
       )}
 

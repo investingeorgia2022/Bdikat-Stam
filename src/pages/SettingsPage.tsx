@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   Check,
   Copy,
   Cpu,
   Database,
+  Loader2,
   Settings as SettingsIcon,
   Sparkles,
   Upload,
@@ -22,6 +25,7 @@ import type {
 import { TRANSLATIONS } from '../i18n/translations';
 import { isSupabaseConfigured } from '../services/repository';
 import type { OnnxRuntimeState } from '../engine/onnxScreener';
+import type { ArbitratorTestResult } from '../engine/arbitratorClient';
 
 interface SettingsPageProps {
   lang: Language;
@@ -33,6 +37,7 @@ interface SettingsPageProps {
   onLoadOnnxFile: (file: File) => Promise<void>;
   onUnloadOnnx: () => void;
   arbitratorConfigured: boolean;
+  onTestArbitratorConnection: (model: ArbitratorModel) => Promise<ArbitratorTestResult>;
 }
 
 const SCHEMA_SUMMARY_SQL = `-- Full production DDL & RLS policies are located in /database/schema.sql
@@ -50,6 +55,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onLoadOnnxFile,
   onUnloadOnnx,
   arbitratorConfigured,
+  onTestArbitratorConnection,
 }) => {
   const t = TRANSLATIONS[lang];
 
@@ -61,6 +67,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [onnxLoading, setOnnxLoading] = useState(false);
   const [onnxError, setOnnxError] = useState<string | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [testResult, setTestResult] = useState<ArbitratorTestResult | null>(null);
+
+  const handleTestConnection = async () => {
+    setTestingConn(true);
+    setTestResult(null);
+    try {
+      const res = await onTestArbitratorConnection(settings.arbitratorModel);
+      setTestResult(res);
+    } finally {
+      setTestingConn(false);
+    }
+  };
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -277,6 +296,76 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               ))}
             </div>
           </div>
+        </div>
+
+        {/* 1-Click Server-Side Gemini 4 Proxy Connection Check */}
+        <div className="p-3.5 rounded-lg border border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.02] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="text-xs min-w-0">
+              <div className="font-semibold text-[#1C1917] dark:text-[#F8F5EE]">
+                {lang === 'he'
+                  ? 'בדיקת חיבור לשרת Gemini 4 (/api/arbitrator)'
+                  : lang === 'en'
+                    ? 'Server-Side Gemini 4 Connection Check'
+                    : 'Live Gemini 4 სერვერული კავშირის შემოწმება'}
+              </div>
+              <div className="text-[11px] text-[#57534E] dark:text-[#94A3B8] mt-0.5">
+                {arbitratorConfigured
+                  ? lang === 'he'
+                    ? 'מפתח השרת (GEMINI_API_KEY) מוגדר באופן מאובטח בסביבת השרת.'
+                    : lang === 'en'
+                      ? 'Server GEMINI_API_KEY secret is configured securely on the Express backend.'
+                      : 'სერვერის GEMINI_API_KEY უსაფრთხოდ არის კონფიგურირებული (server_env).'
+                  : lang === 'he'
+                    ? 'הגדר GEMINI_API_KEY תחת AI Studio Settings > Secrets כדי להפעיל הגהה חיה.'
+                    : lang === 'en'
+                      ? 'Set GEMINI_API_KEY in AI Studio Settings > Secrets to enable Live Gemini 4 Vision audits.'
+                      : 'Live Gemini 4 აუდიტის გასააქტიურებლად დაამატეთ GEMINI_API_KEY პანელში Settings > Secrets.'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleTestConnection}
+              disabled={testingConn}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-cyan-500/40 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300 text-xs font-semibold hover:bg-cyan-500/20 disabled:opacity-60 shrink-0"
+            >
+              {testingConn ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Activity className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>
+                {testingConn
+                  ? lang === 'he'
+                    ? 'בודק חיבור...'
+                    : lang === 'en'
+                      ? 'Testing...'
+                      : 'მოწმდება...'
+                  : lang === 'he'
+                    ? 'בדוק חיבור (Test Gemini 4)'
+                    : lang === 'en'
+                      ? 'Test Connection (Gemini 4)'
+                      : 'კავშირის შემოწმება (Test Gemini 4)'}
+              </span>
+            </button>
+          </div>
+
+          {testResult && (
+            <div
+              className={`flex items-start gap-2 p-2.5 rounded-md border text-[11px] leading-relaxed ${
+                testResult.ok
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+              }`}
+            >
+              {testResult.ok ? (
+                <Check className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              )}
+              <span className="break-words">{testResult.message}</span>
+            </div>
+          )}
         </div>
       </div>
 

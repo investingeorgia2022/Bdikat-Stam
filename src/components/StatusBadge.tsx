@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Eye,
   Scale,
   ShieldAlert,
   ShieldCheck,
@@ -28,6 +29,12 @@ const VERDICT_STYLES: Record<
     bg: 'bg-emerald-500/10',
     border: 'border-emerald-500/30',
     Icon: CheckCircle2,
+  },
+  provisional_clean: {
+    color: 'text-sky-800 dark:text-sky-300',
+    bg: 'bg-sky-500/10',
+    border: 'border-sky-500/35',
+    Icon: Eye,
   },
   bdieved: {
     color: 'text-teal-700 dark:text-teal-400',

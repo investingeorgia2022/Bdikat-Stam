@@ -318,19 +318,27 @@ export const CertificateModal: React.FC<CertificateModalProps> = ({
                 </div>
                 <div className="grid grid-cols-2 gap-2 font-mono-tabular">
                   <div className="p-2.5 rounded border border-[#9A7132]/20 bg-[#F7F3EA]">
-                    <div className="text-[10px] text-[#57534E]">Body Dibuk</div>
+                    <div className="text-[10px] text-[#57534E]">
+                      Dibuk (<span dir="rtl" className="font-stam text-xs">דיבוק</span>)
+                    </div>
                     <div className="text-base font-bold">{inspection.dibuk_count}</div>
                   </div>
                   <div className="p-2.5 rounded border border-[#9A7132]/20 bg-[#F7F3EA]">
-                    <div className="text-[10px] text-[#57534E]">Hefsek / Cracks</div>
+                    <div className="text-[10px] text-[#57534E]">
+                      Hefsek (<span dir="rtl" className="font-stam text-xs">הפסק</span>)
+                    </div>
                     <div className="text-base font-bold">{inspection.crack_count}</div>
                   </div>
                   <div className="p-2.5 rounded border border-[#9A7132]/20 bg-[#F7F3EA]">
-                    <div className="text-[10px] text-[#57534E]">Chaser / Yeter</div>
+                    <div className="text-[10px] text-[#57534E]">
+                      Diffs (<span dir="rtl" className="font-stam text-xs">חסרות ויתרות</span>)
+                    </div>
                     <div className="text-base font-bold">{inspection.missing_extra_count}</div>
                   </div>
                   <div className="p-2.5 rounded border border-[#9A7132]/20 bg-[#F7F3EA]">
-                    <div className="text-[10px] text-[#57534E]">Sacred Name Alerts</div>
+                    <div className="text-[10px] text-[#57534E]">
+                      Sacred (<span dir="rtl" className="font-stam text-xs">שם קודש</span>)
+                    </div>
                     <div className="text-base font-bold text-indigo-700">
                       {inspection.sacred_name_alerts}
                     </div>
@@ -354,8 +362,150 @@ export const CertificateModal: React.FC<CertificateModalProps> = ({
                 )}
 
                 <div className="text-[11px] text-[#57534E]">
-                  Open findings: {anomalies.filter((a) => !a.resolved).length} / {anomalies.length}
+                  Open critical findings:{' '}
+                  {anomalies.filter((a) => !a.resolved && !a.is_advisory).length} /{' '}
+                  {anomalies.filter((a) => !a.is_advisory).length}
+                  {anomalies.some((a) => a.is_advisory) && (
+                    <span className="ml-2 text-amber-700">
+                      · Manual / Macro verify (בדיקה מקרוב): {anomalies.filter((a) => a.is_advisory).length}
+                    </span>
+                  )}
                 </div>
+              </div>
+            </div>
+
+            {/* Holistic Layout & Chaserot v'Yeterot Structured Report (when available) */}
+            {inspection.holistic_audit_json && (
+              <div className="rounded-lg border border-[#9A7132]/30 bg-[#F7F3EA]/70 p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#9A7132]">
+                    Holistic STAM Audit · Layout &amp; חסרות ויתרות ({inspection.holistic_audit_json.model_used})
+                  </div>
+                  <span
+                    className={`text-[10px] font-mono-tabular px-2 py-0.5 rounded border ${
+                      inspection.holistic_audit_json.service_busy
+                        ? 'border-amber-600/35 bg-amber-50 text-amber-800'
+                        : 'border-[#9A7132]/30 bg-white text-[#57534E]'
+                    }`}
+                  >
+                    {inspection.holistic_audit_json.source === 'gemini_live'
+                      ? `Live · ${inspection.holistic_audit_json.strips_analyzed} strips`
+                      : inspection.holistic_audit_json.service_busy
+                        ? '503 Busy · Local Geometry Fallback'
+                        : 'Offline Preview'}
+                  </span>
+                </div>
+
+                {inspection.holistic_audit_json.service_busy && (
+                  <div className="px-2.5 py-1.5 rounded border border-amber-600/30 bg-amber-50 text-[11px] text-amber-900">
+                    {inspection.holistic_audit_json.service_notice_ka ||
+                      `${inspection.holistic_audit_json.model_used} was temporarily busy (503). Local Stage 1–3 structural diagnostics were recorded; re-run Live audit when available.`}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-1.5 text-[11px] font-mono-tabular">
+                  <span
+                    className={`px-2 py-0.5 rounded border ${
+                      inspection.holistic_audit_json.layout_audit.detected_line_count ===
+                      inspection.holistic_audit_json.layout_audit.expected_line_count
+                        ? 'border-emerald-600/30 bg-emerald-50 text-emerald-800'
+                        : 'border-amber-600/35 bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    Lines: {inspection.holistic_audit_json.layout_audit.detected_line_count}/
+                    {inspection.holistic_audit_json.layout_audit.expected_line_count}
+                  </span>
+                  <span className="px-2 py-0.5 rounded border border-[#9A7132]/25 bg-white text-[#1C1917]">
+                    {inspection.holistic_audit_json.layout_audit.script_style === 'arizal'
+                      ? 'אריז"ל'
+                      : inspection.holistic_audit_json.layout_audit.script_style === 'vellish'
+                        ? 'וועליש'
+                        : 'בית יוסף'}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded border ${
+                      inspection.holistic_audit_json.layout_audit.parasha_stuma_valid
+                        ? 'border-emerald-600/30 bg-emerald-50 text-emerald-800'
+                        : 'border-red-600/35 bg-red-50 text-red-800'
+                    }`}
+                  >
+                    פרשה סתומה:{' '}
+                    {inspection.holistic_audit_json.layout_audit.parasha_stuma_valid ? 'OK' : 'Check'}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded border ${
+                      inspection.holistic_audit_json.layout_audit.last_line_placement_ok
+                        ? 'border-emerald-600/30 bg-emerald-50 text-emerald-800'
+                        : 'border-amber-600/35 bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    על הארץ:{' '}
+                    {inspection.holistic_audit_json.layout_audit.last_line_placement_ok ? 'OK' : 'Check'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded border border-[#9A7132]/25 bg-white text-[#57534E]">
+                    שרטוט: {inspection.holistic_audit_json.layout_audit.sirtut_visible ? 'Visible' : 'Faint/NA'}
+                  </span>
+                  {inspection.holistic_audit_json.layout_audit.top_margin_warning && (
+                    <span className="px-2 py-0.5 rounded border border-amber-600/35 bg-amber-50 text-amber-800">
+                      Top Margin Tight (גיליון עליון)
+                    </span>
+                  )}
+                  {(typeof inspection.holistic_audit_json.layout_audit.sacred_names_verified_count === 'number' ||
+                    typeof inspection.holistic_audit_json.layout_audit.sacred_names_expected_count === 'number') && (
+                    <span className="px-2 py-0.5 rounded border border-indigo-600/30 bg-indigo-50 text-indigo-800">
+                      שמות הקודש:{' '}
+                      {typeof inspection.holistic_audit_json.layout_audit.sacred_names_verified_count === 'number'
+                        ? `${inspection.holistic_audit_json.layout_audit.sacred_names_verified_count}/${inspection.holistic_audit_json.layout_audit.sacred_names_expected_count ?? 10}`
+                        : `—/${inspection.holistic_audit_json.layout_audit.sacred_names_expected_count ?? 10}`}
+                    </span>
+                  )}
+                </div>
+
+                {inspection.holistic_audit_json.critical_words_check.length > 0 && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
+                    {inspection.holistic_audit_json.critical_words_check.map((cw, i) => (
+                      <div
+                        key={`${cw.line_number}-${cw.word_hebrew}-${i}`}
+                        className="flex items-center justify-between gap-1.5 px-2 py-1 rounded border border-[#9A7132]/20 bg-white text-[11px]"
+                      >
+                        <span className="font-mono-tabular text-[10px] text-[#57534E]">
+                          L{cw.line_number}
+                        </span>
+                        <span dir="rtl" className="font-stam text-sm font-semibold text-[#1C1917]">
+                          {cw.word_hebrew}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold ${
+                            cw.status === 'ok'
+                              ? 'text-emerald-700'
+                              : cw.status === 'mismatch'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          {cw.status === 'ok' ? '✓' : cw.status === 'mismatch' ? '✕' : '?'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Photo Inspection Limitations Note */}
+            <div className="rounded-lg border border-[#9A7132]/25 bg-[#F7F3EA]/60 px-4 py-3 text-[11px] text-[#57534E] space-y-1.5">
+              <div className="font-semibold text-[#1C1917]">
+                {lang === 'he'
+                  ? 'מגבלות בדיקה מתמונה קדמית אחת (מה שטעון בדיקה פיזית):'
+                  : lang === 'en'
+                    ? 'Photo Inspection Limitations (Requires Physical Verification):'
+                    : 'რაც ერთი წინა ფოტოდან ვერ შემოწმდება (Photo Inspection Limitations):'}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 leading-snug">
+                <div>• {lang === 'he' ? 'כיתוב בצד האחורי (שד"י)' : lang === 'en' ? 'Back-side inscription (שד"י)' : 'უკანა მხარის წარწერა (שד"י)'}</div>
+                <div>• {lang === 'he' ? 'נקבים מיקרוסקופיים מול האור (נקב)' : lang === 'en' ? 'Parchment pinholes against light (נקב)' : 'პერგამენტის მიკრო-ნახვრეტები სინათლეზე (נקב)'}</div>
+                <div>• {lang === 'he' ? 'מדידה פיזית של גיליונות עליון/תחתון' : lang === 'en' ? 'Physical top/bottom margins (גיליונות)' : 'ფიზიკური ზედა/ქვედა მინდვრების გაზომვა (גיליונות)'}</div>
+                <div>• {lang === 'he' ? 'אישור הלכתי סופי בידי מגיה מוסמך (מגיה)' : lang === 'en' ? 'Final Halachic confirmation by a certified Magiah (מגיה)' : 'საბოლოო ჰალახური დადასტურება სერტიფიცირებული მაგიის (מגיה) მიერ'}</div>
               </div>
             </div>
 

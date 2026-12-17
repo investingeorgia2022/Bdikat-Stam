@@ -32,6 +32,7 @@ import type {
   SegmentedLetter,
 } from '../types/stam';
 import { TRANSLATIONS } from '../i18n/translations';
+import { getHonestDisplayChar } from '../halacha/halachaEngine';
 import {
   ACCEPTED_IMAGE_MIME,
   type ImageSourceKind,
@@ -974,10 +975,10 @@ export const ParchmentCanvas: React.FC<ParchmentCanvasProps> = React.memo(({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className="relative flex-1 min-w-0 min-h-[240px] sm:min-h-[300px] lg:min-h-0 flex flex-col bg-[#EFE9DC] dark:bg-[#070A0F] overflow-hidden select-none"
+      className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-[#EFE9DC] dark:bg-[#070A0F] overflow-x-clip lg:overflow-hidden select-none"
     >
-      {/* Top Canvas Instrument Toolbar — strictly <= 2 compact, non-clipping rows on mobile */}
-      <div className="shrink-0 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-1.5 px-2.5 sm:px-3 py-1.5 border-b border-black/8 dark:border-white/8 bg-[#FFFDF8]/95 dark:bg-[#0D111A]/95 backdrop-blur-md z-20 min-w-0">
+      {/* Top Canvas Instrument Toolbar — strictly <= 2 compact, unclipped rows on 360px–412px mobile */}
+      <div className="shrink-0 relative flex flex-col xl:flex-row xl:items-center xl:justify-between gap-1.5 px-2.5 sm:px-3 py-2 border-b border-black/8 dark:border-white/8 bg-[#FFFDF8] dark:bg-[#0D111A] z-20 min-w-0">
         {/* Row 1: Layer Mode Segmented Control (+ Split Curtain slider when active) */}
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <div className="grid grid-cols-4 sm:inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-black/[0.04] dark:bg-white/[0.04] border border-black/8 dark:border-white/8 w-full sm:w-auto">
@@ -1294,7 +1295,7 @@ export const ParchmentCanvas: React.FC<ParchmentCanvasProps> = React.memo(({
         onPointerUp={handleViewportPointerUp}
         onPointerCancel={handleViewportPointerUp}
         onLostPointerCapture={handleViewportPointerUp}
-        className={`relative flex-1 min-h-0 flex items-center justify-center overflow-hidden p-3 sm:p-5 touch-none ${
+        className={`relative flex-1 min-h-[210px] sm:min-h-[260px] lg:min-h-0 flex items-center justify-center overflow-hidden p-2.5 sm:p-5 touch-none ${
           dewarpMode ? 'cursor-crosshair' : isPanning ? 'cursor-grabbing' : 'cursor-grab'
         }`}
       >
@@ -1311,7 +1312,11 @@ export const ParchmentCanvas: React.FC<ParchmentCanvasProps> = React.memo(({
         >
           <canvas
             ref={displayCanvasRef}
-            className="max-w-full max-h-[60dvh] lg:max-h-[72dvh] w-auto h-auto rounded-lg shadow-xl border border-[#9A7132]/25 dark:border-[#D4AF6A]/20 block"
+            className={`max-w-full ${
+              (selectedLetter || selectedAnomaly) && !dewarpMode
+                ? 'max-h-[38dvh] sm:max-h-[46dvh] lg:max-h-[72dvh]'
+                : 'max-h-[48dvh] sm:max-h-[56dvh] lg:max-h-[72dvh]'
+            } w-auto h-auto rounded-lg shadow-xl border border-[#9A7132]/25 dark:border-[#D4AF6A]/20 block`}
           />
 
           {/* GPU-Smooth Progressive Darkening Scan Veil (pointer-events-none, transform + opacity only) */}
@@ -1464,46 +1469,65 @@ export const ParchmentCanvas: React.FC<ParchmentCanvasProps> = React.memo(({
         </div>
       </div>
 
-      {/* Compact Docked Selected-Letter Bar — full-width readable status + zero canvas/dock collision */}
+      {/* Compact Docked Selected-Letter Bar — full-width readable status + zero bottom clipping on mobile */}
       {(selectedLetter || selectedAnomaly) && !dewarpMode && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className="shrink-0 border-t border-[#D4AF6A]/25 bg-[#0D111A] text-[#F8F5EE] px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+          className="shrink-0 relative z-20 border-t border-[#D4AF6A]/25 bg-[#0D111A] text-[#F8F5EE] px-3 py-2.5 pb-[max(12px,env(safe-area-inset-bottom))] sm:pb-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
         >
           <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
-            <span
-              dir="rtl"
-              className="font-stam text-xl sm:text-2xl font-bold leading-none text-[#E8C98A] px-2 py-1 rounded-md bg-white/8 shrink-0"
-            >
-              {selectedAnomaly?.detected_char || selectedLetter?.predictedChar || '?'}
-            </span>
-            <div className="min-w-0 flex-1 text-[11px] leading-snug space-y-0.5">
-              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-tabular text-[#F8F5EE]">
-                <span className="font-semibold">
-                  L{(selectedAnomaly?.line_index ?? selectedLetter?.lineIndex ?? 0) + 1} · #
-                  {(selectedAnomaly?.letter_index ?? selectedLetter?.index ?? 0) + 1}
-                </span>
-                {(selectedAnomaly?.expected_char || selectedLetter?.expectedChar) &&
-                  (selectedAnomaly?.expected_char || selectedLetter?.expectedChar) !==
-                    (selectedAnomaly?.detected_char || selectedLetter?.predictedChar) && (
-                    <span className="text-[#94A3B8]">
-                      (
-                      <span dir="rtl" className="font-stam text-xs text-[#E8C98A]">
-                        {selectedAnomaly?.expected_char || selectedLetter?.expectedChar}
+            {(() => {
+              const honest = selectedLetter ? getHonestDisplayChar(selectedLetter) : null;
+              const shownChar =
+                selectedAnomaly?.arbitrator_verdict_json?.identified_letter ||
+                (selectedAnomaly && selectedAnomaly.local_confidence >= 0.6
+                  ? selectedAnomaly.detected_char
+                  : honest?.char || selectedAnomaly?.expected_char || '·');
+              const isUnverified =
+                !selectedAnomaly?.arbitrator_verdict_json && Boolean(honest?.unverified);
+              const expected = selectedAnomaly?.expected_char || selectedLetter?.expectedChar;
+              return (
+                <>
+                  <span
+                    dir="rtl"
+                    className={`font-stam text-xl sm:text-2xl font-bold leading-none px-2 py-1 rounded-md bg-white/8 shrink-0 ${
+                      isUnverified ? 'text-[#CBD5E1] border border-dashed border-white/25' : 'text-[#E8C98A]'
+                    }`}
+                    title={isUnverified ? 'Unverified canonical alignment' : undefined}
+                  >
+                    {shownChar}
+                  </span>
+                  <div className="min-w-0 flex-1 text-[11px] leading-snug space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-tabular text-[#F8F5EE]">
+                      <span className="font-semibold">
+                        L{(selectedAnomaly?.line_index ?? selectedLetter?.lineIndex ?? 0) + 1} · #
+                        {(selectedAnomaly?.letter_index ?? selectedLetter?.index ?? 0) + 1}
                       </span>
-                      )
-                    </span>
-                  )}
-                <span className="text-[#94A3B8]">·</span>
-                <span className="text-[#CBD5E1]">
-                  {Math.round(
-                    (selectedAnomaly?.local_confidence ?? selectedLetter?.localConfidence ?? 0) *
-                      100
-                  )}
-                  %
-                </span>
-              </div>
+                      {expected && !isUnverified && expected !== shownChar && (
+                        <span className="text-[#94A3B8]">
+                          (
+                          <span dir="rtl" className="font-stam text-xs text-[#E8C98A]">
+                            {expected}
+                          </span>
+                          )
+                        </span>
+                      )}
+                      <span className="text-[#94A3B8]">·</span>
+                      <span className="text-[#CBD5E1]">
+                        {isUnverified
+                          ? lang === 'ka'
+                            ? 'არავერიფიცირებული'
+                            : lang === 'he'
+                              ? 'ממתין לאימות'
+                              : 'Unverified'
+                          : `${Math.round(
+                              (selectedAnomaly?.local_confidence ??
+                                selectedLetter?.localConfidence ??
+                                0) * 100
+                            )}%`}
+                      </span>
+                    </div>
               <div className="text-[11px] leading-snug break-words">
                 <span
                   className={
@@ -1522,6 +1546,7 @@ export const ParchmentCanvas: React.FC<ParchmentCanvasProps> = React.memo(({
                   {selectedAnomaly &&
                     selectedAnomaly.local_confidence < 0.5 &&
                     !selectedAnomaly.arbitrator_verdict_json &&
+                    !selectedAnomaly.is_advisory &&
                     selectedAnomaly.severity !== 'pasul' && (
                       <span className="ml-1.5 text-[#94A3B8] font-normal">
                         ({lang === 'ka' ? 'გადამოწმება' : lang === 'he' ? 'לאימות' : 'Review'})
@@ -1530,6 +1555,9 @@ export const ParchmentCanvas: React.FC<ParchmentCanvasProps> = React.memo(({
                 </span>
               </div>
             </div>
+                </>
+              );
+            })()}
             {onClearSelection && (
               <button
                 type="button"
